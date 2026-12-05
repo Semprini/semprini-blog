@@ -17,7 +17,7 @@ to S3, apply any content the change needs in production (a diagram script, a sni
 edit), then verify on the live site. Downtime from a restart is fine. Local tests passing is not
 done.
 
-**Host:** `ubuntu@3.107.254.151` — AWS Lightsail, `ap-southeast-2`, instance `semprini-core`,
+**Host:** `ubuntu@192.168.1.39` — Semprini-Core, the home PC that runs semprini-core (since 2026-12-04; Lightsail is deleted),
 x86_64. SSH by key, no `~/.ssh/config` entry needed. Traefik (from semprini-core) fronts it;
 the web container binds `172.17.0.1:8000` only.
 
@@ -31,7 +31,7 @@ the web container binds `172.17.0.1:8000` only.
 Then, **always**, because static is served from S3 and not by Django:
 
 ```bash
-ssh ubuntu@3.107.254.151 'cd ~/semprini-blog \
+ssh ubuntu@192.168.1.39 'cd ~/semprini-blog \
   && docker cp semprini-blog-web-1:/app/static_collected/. data/static_collected/ \
   && python3 upload_static_s3.py'
 ```
@@ -48,7 +48,7 @@ ssh ubuntu@3.107.254.151 'cd ~/semprini-blog \
 3. **Migrations run in the container's CMD**, so `docker compose up -d web` applies them. That
    makes a restart a schema change. **Take a dump first:**
    ```bash
-   ssh ubuntu@3.107.254.151 'docker exec semprini-blog-db-1 sh -c \
+   ssh ubuntu@192.168.1.39 'docker exec semprini-blog-db-1 sh -c \
      "pg_dump -U \$POSTGRES_USER -d \$POSTGRES_DB" | gzip > ~/snapshots/semprini-blog-$(date -u +%Y%m%dT%H%M%SZ).sql.gz'
    ```
 4. **The host is authoritative for secrets and data.** `.env.prod`, `.env.prod.db`,
@@ -59,7 +59,7 @@ ssh ubuntu@3.107.254.151 'cd ~/semprini-blog \
 ### Verifying a deploy
 
 ```bash
-ssh ubuntu@3.107.254.151 'cd ~/semprini-blog && docker compose ps \
+ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && docker compose ps \
   && docker exec semprini-blog-web-1 python manage.py showmigrations devcast | tail -3'
 curl -s -o /dev/null -w "%{http_code}\n" https://semprini.me/
 ```

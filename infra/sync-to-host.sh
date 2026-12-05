@@ -23,7 +23,7 @@ set -euo pipefail
 DEPLOY=0
 if [ "${1:-}" = "--deploy" ]; then DEPLOY=1; shift; fi
 
-HOST="${1:-${SEMPRINI_HOST:-ubuntu@3.107.254.151}}"
+HOST="${1:-${SEMPRINI_HOST:-ubuntu@192.168.1.39}}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)/"
 DEST="~/semprini-blog/"
 
