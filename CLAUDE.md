@@ -28,23 +28,43 @@ the web container binds `172.17.0.1:8000` only.
 ./infra/sync-to-host.sh --deploy   # sync, rebuild web+narrator, restart, wait for gunicorn
 ```
 
+**From the Windows PC** there is no `rsync` in Git Bash, and WSL's does not know the host's key.
+Send the files you changed over SSH, then run the script's rebuild step by hand:
+
+```bash
+F="app/static/js/avatar.js CLAUDE.md"      # the files you changed, relative to the repo root
+tar cf - --owner=0 --group=0 --mode=u=rw,go=r $F \
+  | ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && tar xf - --no-same-owner --no-overwrite-dir'
+sha1sum $F | sed 's/ \*/  /' | ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && sha1sum -c -'
+ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && docker compose build web narrator \
+  && docker compose up -d web narrator'
+```
+
+That `--mode` drops the executable bit, so send `*.sh` files another way.
+
 Then, **always**, because static is served from S3 and not by Django:
 
 ```bash
-ssh ubuntu@192.168.1.39 'cd ~/semprini-blog \
-  && docker cp semprini-blog-web-1:/app/static_collected/. data/static_collected/ \
-  && python3 upload_static_s3.py'
+ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && docker run --rm --env-file .env.prod.db \
+  -e STATIC_DIR=/app/static_collected -v "$PWD/upload_static_s3.py:/tmp/upload_static_s3.py:ro" \
+  --entrypoint python semprini-blog-web /tmp/upload_static_s3.py'
 ```
+
+This runs the uploader inside the freshly built image, which holds both the static files and
+`boto3`. Running it on the host directly does not work as `ubuntu`: that user has no `boto3`, and
+`data/static_collected/` belongs to `paul`.
 
 ### Five things that will catch you out
 
 1. **Python deps come from `app/requirements.txt`, not `pyproject.toml`.** The Dockerfile
    `pip install -r /requirements.txt`. Adding a dependency to `pyproject.toml` alone changes
-   nothing in the container — it must go in both.
+   nothing in the container — it must go in both. Most of it is unpinned, so **a rebuild can
+   upgrade packages you did not touch** (2026-12-24 took `python-dateutil` from 2.9 to 4.0).
+   Check the site's pages after every rebuild, not only the change you made.
 2. **Static is served from S3**, `STATIC_URL=https://s3.ap-southeast-2.amazonaws.com/semprini.me/static/`.
    `collectstatic` runs at *image build* time into `/app/static_collected` inside the container.
-   Nothing publishes it. New JS/CSS 404s in the browser until the `docker cp` + `upload_static_s3.py`
-   above is run. `data/static_collected/` on the host is the staging copy the uploader reads.
+   Nothing publishes it. New JS/CSS 404s in the browser until the upload above is run.
+   `data/static_collected/` on the host is an old staging copy and is no longer used.
 3. **Migrations run in the container's CMD**, so `docker compose up -d web` applies them. That
    makes a restart a schema change. **Take a dump first:**
    ```bash
@@ -62,6 +82,9 @@ ssh ubuntu@192.168.1.39 'cd ~/semprini-blog \
 ssh ubuntu@192.168.1.39 'cd ~/semprini-blog && docker compose ps \
   && docker exec semprini-blog-web-1 python manage.py showmigrations devcast | tail -3'
 curl -s -o /dev/null -w "%{http_code}\n" https://semprini.me/
+# each static file you changed should match its live copy
+curl -s https://s3.ap-southeast-2.amazonaws.com/semprini.me/static/js/avatar.js | sha1sum
+sha1sum < app/static/js/avatar.js
 ```
 
 ## Architecture
