@@ -61,17 +61,45 @@ const GESTURE_DRIFT = 0.06;                    // a held hand is never quite sti
 // the left, nearest the text, so it does the pointing and .L mostly beats along.
 // The view is only as wide as the body, so a hand much past x -0.95 / +0.75 at
 // this depth leaves the frame - these all sit inside that.
+// `palm` is the way the pads face and `fingers` the way the paw points; without
+// `fingers` it carries on along the forearm. An open palm is what makes a gesture
+// read as friendly, so talking hands turn up and out, never flat down. A palm
+// that faces the reader also costs the forearm least roll: straight up is near the limit.
 const GESTURES = [
-	{ weight: 3, L: [ 0.26, - 1.00, 0.88 ], R: [ - 0.46, - 1.00, 0.88 ] },   // both hands, talking
-	{ weight: 2, L: null, R: [ - 0.92, - 0.98, 0.72 ] },                     // open hand towards the text
-	{ weight: 2, L: [ 0.62, - 0.74, 0.80 ], R: null },                       // one hand up, making a point
-	{ weight: 2, L: null, R: [ - 0.84, - 0.70, 0.78 ] },                     // the near hand, raised
+	{   // both hands, talking: open to the reader, as if holding the idea out
+		weight: 3,
+		L: { at: [ 0.26, - 1.00, 0.88 ], palm: [ 0.10, 0.25, 0.95 ], fingers: [ 0.40, 0.90, 0.30 ] },
+		R: { at: [ - 0.46, - 1.00, 0.88 ], palm: [ - 0.10, 0.25, 0.95 ], fingers: [ - 0.40, 0.90, 0.30 ] },
+	},
+	{   // open hand towards the text
+		weight: 2, L: null,
+		R: { at: [ - 0.86, - 0.98, 0.76 ], palm: [ 0.10, 0.25, 0.95 ] },
+	},
+	{   // one hand up, making a point
+		weight: 2, R: null,
+		L: { at: [ 0.62, - 0.74, 0.80 ], palm: [ - 0.45, 0.10, 0.90 ], fingers: [ 0.15, 1, 0.20 ] },
+	},
+	{   // the near hand, raised
+		weight: 2, L: null,
+		R: { at: [ - 0.84, - 0.70, 0.78 ], palm: [ 0.35, 0.35, 0.87 ], fingers: [ - 0.55, 0.80, 0.20 ] },
+	},
 	{ weight: 1, L: null, R: null },                                         // hands down for a beat
 ];
-// The section can be anywhere on the page, and pointing straight at it would
-// throw the paw out of frame; the target is pulled back to the edge of what the
-// camera sees, which still reads as pointing that way.
-const POINT_LIMIT = { x: - 1.35, yLo: - 1.6, yHi: 0.05 };
+const SHOW_PALM = [ 0, 0.20, 0.98 ];           // pointing at the text or a title: "here it is"
+const INVITE = { palm: [ 0, 0.40, 0.90 ], fingers: [ 0.45, 0.80, 0.35 ] };    // the free hand, to the reader (.L; mirrored for .R)
+const INVITE_Y = - 1.6;                        // ... held low, clear of the muzzle
+const GREET_PALM = [ 0, 0.10, 1 ];             // following the cursor: pads to the glass
+const WRIST_BEND = THREE.MathUtils.degToRad( 58 );   // most the paw leaves the line of the forearm
+// Turning a palm over is shared along the arm, so no one joint wrings the skin: a little
+// from the shoulder, near half of the rest in the forearm, what is left at the wrist.
+const SHOULDER_ROLL = 0.12;
+const FOREARM_ROLL = 0.45;
+const MAX_ROLL = THREE.MathUtils.degToRad( 100 );    // past this the palm just does not come all the way
+
+// What is being pointed at can be anywhere on the page, and reaching straight for
+// it would throw the paw out of frame. The arm goes no further than the edge of
+// what the camera sees, and the paw itself points the rest of the way.
+const POINT_LIMIT = { L: 0.9, R: - 1.1, yLo: - 1.6, yHi: 0.05 };
 
 let camera, scene, renderer;
 let skinned, ikSolver;
@@ -79,6 +107,7 @@ let head, headRestQuat;
 let torso, torsoRestQuat, torsoRestPos;
 const arms = {};            // side -> { ik, upper, hand, restTarget, target, active }
 const face = {};            // lids, brows, ears, mouth bones + rest transforms
+const lidRest = {};
 const tmpQ = new THREE.Quaternion();
 const tmpQ2 = new THREE.Quaternion();
 const tmpQ3 = new THREE.Quaternion();
@@ -131,7 +160,8 @@ const geo = { section: null, bar: null, scrollY: 0, linkVisible: false };
 
 // --- expression state. Every value is a 0..1 (or signed) intent that the
 // face update eases towards, so later features can set them directly.
-const LID_OPEN = 0.06;      // lid bone scale.y when the eye is open (patch hides under the brow)
+const LID_HIDE = 0.02;      // a lid less closed than this is not drawn: even flat it leaves a sliver by the brow
+const LID_LEAN = 0.3;       // radians a barely lowered lid tips forward, to clear the bulge of the eye
 const BREATH_PERIOD = 4.2;
 const expr = {
 	blink: { L: 0, R: 0 },          // 0 open .. 1 closed (target)
@@ -451,6 +481,57 @@ function presentLook( now ) {
 
 }
 
+// What an arm is asked to do: a point to reach for, the way the pads face and,
+// optionally, the way the paw points. One per side, reused every frame.
+class Aim {
+
+	constructor() {
+
+		this.point = new THREE.Vector3();
+		this.palm = new THREE.Vector3();
+		this.fingers = new THREE.Vector3();
+		this.bent = false;      // does `fingers` apply?
+
+	}
+
+	set( point, palm, fingers = null ) {
+
+		this.point.copy( point );
+		this.palm.fromArray( palm ).normalize();
+		this.bent = fingers !== null;
+		if ( fingers ) this.fingers.fromArray( fingers ).normalize();
+		return this;
+
+	}
+
+}
+const aim = { L: new Aim(), R: new Aim() };
+
+// Reach for a point as far as the frame allows, with the paw turned towards where it
+// really is. `lift` leans the fingers upwards, for a wave rather than a point.
+const pointFingers = [ 0, 0, 0 ];
+function pointTo( side, at, palm, lift, yHi = Infinity ) {
+
+	arms[ side ].upper.getWorldPosition( tmpV );
+	tmpV2.subVectors( at, tmpV ).normalize();
+	pointFingers[ 0 ] = tmpV2.x;
+	pointFingers[ 1 ] = lift ? Math.max( tmpV2.y, 0 ) + lift : tmpV2.y;
+	pointFingers[ 2 ] = 0.2;
+	tmpV.copy( at );
+	tmpV.x = side === 'L' ? Math.min( at.x, POINT_LIMIT.L ) : Math.max( at.x, POINT_LIMIT.R );
+	tmpV.y = Math.min( Math.max( at.y, POINT_LIMIT.yLo ), yHi );
+	return aim[ side ].set( tmpV, palm, pointFingers );
+
+}
+
+// The arm on the cursor's side goes to meet it, pads to the glass and fingers up.
+function greet( out ) {
+
+	const side = lookPoint.x >= 0 ? 'L' : 'R';
+	out[ side ] = pointTo( side, lookPoint, GREET_PALM, 0.5 );
+
+}
+
 // Presenter hands. Gesture targets are authored positions rather than
 // directions: updateArms aims the arm at the point and extends it to its own
 // reach, so a position roughly a reach away lands where it was drawn.
@@ -459,7 +540,7 @@ function presentArms( now, out ) {
 	// The pointer took over: the nearer arm follows it, as it does in the header.
 	if ( now < present.attentionUntil ) {
 
-		out[ lookPoint.x >= 0 ? 'L' : 'R' ] = lookPoint;
+		greet( out );
 		return;
 
 	}
@@ -471,9 +552,7 @@ function presentArms( now, out ) {
 
 		if ( sectionPoint( handPoint.R, true ) ) {
 
-			handPoint.R.x = Math.max( handPoint.R.x, POINT_LIMIT.x );
-			handPoint.R.y = Math.min( Math.max( handPoint.R.y, POINT_LIMIT.yLo ), POINT_LIMIT.yHi );
-			out.R = handPoint.R;
+			out.R = pointTo( 'R', handPoint.R, SHOW_PALM, 0, POINT_LIMIT.yHi );
 			return;
 
 		}
@@ -485,10 +564,12 @@ function presentArms( now, out ) {
 	const drift2 = GESTURE_DRIFT * Math.sin( elapsed * 2 * Math.PI / 2.3 );
 	for ( const side of [ 'L', 'R' ] ) {
 
-		const at = present.gesture[ side ];
-		if ( ! at ) continue;
+		const hand = present.gesture[ side ];
+		if ( ! hand ) continue;
+		const { at, palm, fingers } = hand;
 		const wobble = side === 'L' ? drift : drift2;
-		out[ side ] = handPoint[ side ].set( at[ 0 ], at[ 1 ] + wobble, at[ 2 ] + wobble * 0.5 );
+		handPoint[ side ].set( at[ 0 ], at[ 1 ] + wobble, at[ 2 ] + wobble * 0.5 );
+		out[ side ] = aim[ side ].set( handPoint[ side ], palm, fingers );
 
 	}
 
@@ -518,8 +599,8 @@ function onModelLoaded( gltf ) {
 	torsoRestQuat = torso.quaternion.clone();
 	torsoRestPos = torso.position.clone();
 
-	// Face bones: Lid/Brow/Mouth were authored pointing straight down, so their
-	// local +Y is world down and scale.y extends the patch downwards.
+	// Face bones: Brow and Mouth were authored pointing straight down, so their local +Y
+	// is world down. Lid runs down the slope of the eye; scale.y draws the lid along it.
 	for ( const side of [ 'L', 'R' ] ) {
 
 		const lid = bone( `Lid${ side }` );
@@ -530,7 +611,8 @@ function onModelLoaded( gltf ) {
 			browRestPos: brow.position.clone(),
 			earRestQuat: ear.quaternion.clone(),
 		};
-		lid.scale.y = LID_OPEN;
+		lidRest[ side ] = lid.quaternion.clone();
+		setLid( side, 0 );
 
 	}
 
@@ -545,6 +627,12 @@ function onModelLoaded( gltf ) {
 		const upper = bone( `UpperArm${ side }` );
 		const fore = bone( `ForeArm${ side }` );
 		const restTarget = hand.getWorldPosition( new THREE.Vector3() );
+		// The paw at rest: the bone's +Y runs along the fingers, the thumb is on the
+		// body's side and the pads face down and back.
+		const handQuat = hand.getWorldQuaternion( new THREE.Quaternion() );
+		const fingers = new THREE.Vector3( 0, 1, 0 ).applyQuaternion( handQuat );
+		const palmRest = new THREE.Vector3( side === 'L' ? - 1 : 1, 0, 0 ).cross( fingers ).normalize();
+		if ( palmRest.y > 0 ) palmRest.negate();
 		const ik = {
 			target: index( `IK_Hand${ side }` ),
 			effector: index( `Hand${ side }` ),
@@ -553,16 +641,23 @@ function onModelLoaded( gltf ) {
 			minAngle: 0.0,
 			maxAngle: 0.5,
 		};
+		// Normalised: the file's are rounded, and angleTo() between a rounded pair never
+		// gets near zero, which kept a resting arm "moving" for ever.
+		const restPose = [ upper, fore, hand ].map( ( b ) => [ b, b.quaternion.clone().normalize() ] );
 		arms[ side ] = {
 			ik: ikBone,
 			chain: ik,
 			upper,
-			links: [ upper, fore ],
-			restQuats: [ upper.quaternion.clone(), fore.quaternion.clone() ],
+			fore, hand, restPose, handRest: restPose[ 2 ][ 1 ],
+			palmRest: palmRest.applyQuaternion( handQuat.invert() ),      // in the bone's own axes
+			palm: new THREE.Vector3(), fingers: new THREE.Vector3(),
+			roll: 0, rollGoal: 0,       // turn of the paw about the forearm, now and wanted
+			bend: 0,                    // 0 = paw in line with the forearm .. 1 = towards `fingers`
 			restTarget,
 			target: restTarget.clone(),
 			goal: restTarget.clone(),
-			pointing: false,
+			solve: false,               // does it need IK this frame?
+			homing: true,               // on its way back to rest, or there
 		};
 		iks.push( ik );
 
@@ -845,6 +940,17 @@ function updateEars( dt ) {
 
 }
 
+// The lid is modelled shut; its bone runs down the eye from the top. The eye bulges
+// between the bone's two ends, so a lid that is only part way down leans out over it.
+function setLid( side, closed ) {
+
+	const lid = face[ side ].lid;
+	const drawn = closed > LID_HIDE ? 1 : 0;
+	lid.scale.set( drawn, drawn * closed, drawn );
+	lid.quaternion.copy( lidRest[ side ] ).multiply( tmpQ.setFromEuler( tmpE.set( - LID_LEAN * ( 1 - closed ), 0, 0 ) ) );
+
+}
+
 function updateFace( dt, breath ) {
 
 	updateBlink( dt );
@@ -858,12 +964,13 @@ function updateFace( dt, breath ) {
 		const f = face[ s ];
 		// lid: open value + narrow squint + blink (blink wins)
 		const closed = Math.max( expr.blinkNow[ s ], 0.45 * expr.narrowNow );
-		f.lid.scale.y = THREE.MathUtils.lerp( LID_OPEN, 1.0, closed );
-		// brow: follows the lid a little on blinks, drops when narrowing, raises on demand
+		setLid( s, closed );
+		// brow: follows the lid a little on blinks, drops when narrowing, raises on demand.
+		// Its position is in Head space, where +Y is up.
 		let drop = 0.35 * expr.blinkNow[ s ] * 0.04 + 0.05 * expr.narrowNow - 0.045 * expr.browRaiseNow;
-		drop += 0.0025 * breath;   // breathing carries the brows very slightly
+		drop -= 0.0025 * breath;   // breathing carries the brows very slightly
 		f.brow.position.copy( f.browRestPos );
-		f.brow.position.y += drop;
+		f.brow.position.y -= drop;
 
 	}
 
@@ -904,7 +1011,7 @@ function updateHead( dt, breath ) {
 function updateArms( dt, now, linkVisible ) {
 
 	// Presenting owns the arms while it runs. Otherwise: hovering a post title
-	// puts the right paw on the title and the left paw towards the viewer, and
+	// puts the nearer paw on the title and opens the other to the viewer, and
 	// failing that the arm on the cursor's side points; the other rests.
 	const pointAt = { L: null, R: null };
 	if ( presenting() ) {
@@ -913,12 +1020,15 @@ function updateArms( dt, now, linkVisible ) {
 
 	} else if ( linkVisible ) {
 
-		pointAt.R = linkPoint;
-		pointAt.L = camera.position;
+		// The nearer one, or the arm would have to cross in front of the face.
+		const near = linkPoint.x >= 0 ? 'L' : 'R', far = near === 'L' ? 'R' : 'L';
+		pointAt[ near ] = pointTo( near, linkPoint, SHOW_PALM, 0, POINT_LIMIT.yHi );
+		const [ x, y, z ] = INVITE.fingers;
+		pointAt[ far ] = aim[ far ].set( tmpV.copy( camera.position ).setY( INVITE_Y ), INVITE.palm, far === 'L' ? [ x, y, z ] : [ - x, y, z ] );
 
 	} else if ( pointerInHotzone ) {
 
-		pointAt[ lookPoint.x >= 0 ? 'L' : 'R' ] = lookPoint;
+		greet( pointAt );
 
 	}
 
@@ -927,37 +1037,36 @@ function updateArms( dt, now, linkVisible ) {
 	for ( const side of [ 'L', 'R' ] ) {
 
 		const arm = arms[ side ];
-		arm.pointing = pointAt[ side ] !== null;
-		if ( arm.pointing ) {
+		const to = pointAt[ side ];
+		if ( to ) {
 
 			arm.upper.getWorldPosition( tmpV );
-			tmpV2.subVectors( pointAt[ side ], tmpV ).normalize();
+			tmpV2.subVectors( to.point, tmpV ).normalize();
 			arm.goal.copy( tmpV ).addScaledVector( tmpV2, ARM_REACH );
 
 		} else {
-			// Ease back to the authored rest pose rather than an arbitrary IK solution
+
 			arm.goal.copy( arm.restTarget );
-			for ( let i = 0; i < 2; i ++ ) {
-
-				if ( arm.links[ i ].quaternion.angleTo( arm.restQuats[ i ] ) > 1e-4 ) {
-
-					arm.links[ i ].quaternion.slerp( arm.restQuats[ i ], k );
-					moved = true;
-
-				}
-
-			}
 
 		}
 
-		if ( arm.target.distanceToSquared( arm.goal ) > 1e-8 ) {
+		// Going to rest is the way out in reverse, solved all the way down, so an arm
+		// called back half way carries on from where it is.
+		const turning = turnPaw( arm, to, k );
+		const reaching = arm.target.distanceToSquared( arm.goal ) > ( to ? 1e-8 : 1e-6 );
+		if ( reaching ) arm.target.lerp( arm.goal, k );
+		arm.solve = turning || reaching;
+		if ( arm.solve ) moved = true;
+		else if ( ! to ) {
 
-			arm.target.lerp( arm.goal, k );
-			if ( arm.pointing ) moved = true;
+			// There, near enough: settle on the authored pose rather than an IK solution
+			for ( const [ bone, rest ] of arm.restPose ) {
 
-		} else if ( arm.pointing ) {
+				if ( bone.quaternion.angleTo( rest ) <= 1e-4 ) continue;
+				bone.quaternion.slerp( rest, k );
+				moved = true;
 
-			arm.pointing = false;   // settled: no need to re-solve
+			}
 
 		}
 
@@ -969,17 +1078,116 @@ function updateArms( dt, now, linkVisible ) {
 
 }
 
+// Ease the paw towards the way this aim wants it, or back in line with the arm when
+// there is none. True while it is still turning.
+function turnPaw( arm, to, k ) {
+
+	const bent = to !== null && to.bent;
+	arm.homing = to === null;
+	if ( to ) arm.palm.copy( to.palm );
+	else arm.rollGoal = 0;
+	if ( bent ) {
+
+		// with the wrist straight there is nothing to swing round from
+		if ( arm.bend < 0.02 ) arm.fingers.copy( to.fingers );
+		else arm.fingers.lerp( to.fingers, k ).normalize();
+
+	}
+	const bend = bent ? 1 : 0;
+	arm.bend += ( bend - arm.bend ) * k;
+	arm.roll += ( arm.rollGoal - arm.roll ) * k;
+	return Math.abs( bend - arm.bend ) + Math.abs( arm.rollGoal - arm.roll )
+		+ ( bent ? arm.fingers.distanceTo( to.fingers ) : 0 ) > 1e-3;
+
+}
+
+const foreQ = new THREE.Quaternion();
+const handQ = new THREE.Quaternion();
+const bendQ = new THREE.Quaternion();
+const rollQ = new THREE.Quaternion();
+const axis = new THREE.Vector3();
+const aimed = new THREE.Vector3();
+const facing = new THREE.Vector3();
+
+// The line of the forearm, and the paw as IK and the rest pose leave it.
+function readForearm( arm ) {
+
+	arm.upper.updateWorldMatrix( false, true );
+	arm.fore.getWorldPosition( tmpV );
+	arm.hand.getWorldPosition( axis ).sub( tmpV ).normalize();
+	arm.fore.getWorldQuaternion( foreQ );
+	handQ.copy( foreQ ).multiply( arm.handRest );
+
+}
+
+// Lean `from` towards the way the fingers should point, as far as the wrist allows.
+function leanWrist( arm, from ) {
+
+	const off = from.angleTo( arm.fingers );
+	aimed.copy( from );
+	if ( off > 1e-3 && arm.bend > 0 ) {
+
+		tmpV.crossVectors( from, arm.fingers ).normalize();
+		aimed.applyAxisAngle( tmpV, arm.bend * Math.min( off, WRIST_BEND ) );
+
+	}
+	return bendQ.setFromUnitVectors( from, aimed );
+
+}
+
+// Turn a bone about an axis given in world space.
+function rollBone( bone, about, angle ) {
+
+	bone.getWorldQuaternion( tmpQ2 ).premultiply( rollQ.setFromAxisAngle( about, angle ) );
+	bone.parent.getWorldQuaternion( parentQInv ).invert();
+	bone.quaternion.copy( parentQInv ).multiply( tmpQ2 );
+
+}
+
+// IK puts the wrist in place and leaves the paw however the arm happened to roll. Turn
+// it to face the way the gesture wants: a roll shared along the arm, then a bend at the
+// wrist. The roll is eased as an angle (turnPaw) rather than taken straight from the
+// pose, because the angle wanted jumps from one side to the other as it passes 180.
+function orientPaw( arm ) {
+
+	readForearm( arm );
+	// Pads as they are and as wanted, both seen square on to the forearm.
+	facing.copy( arm.palm ).applyQuaternion( leanWrist( arm, axis ).invert() ).projectOnPlane( axis );
+	aimed.copy( arm.palmRest ).applyQuaternion( handQ ).projectOnPlane( axis );
+	if ( ! arm.homing && facing.lengthSq() > 0.01 ) {
+
+		const angle = Math.atan2( tmpV.crossVectors( aimed, facing ).dot( axis ), aimed.dot( facing ) );
+		arm.rollGoal = THREE.MathUtils.clamp( angle, - MAX_ROLL, MAX_ROLL );
+
+	}
+
+	// Swing the elbow a little round the line from shoulder to wrist: the wrist stays put.
+	arm.upper.getWorldPosition( tmpV );
+	arm.hand.getWorldPosition( tmpV2 ).sub( tmpV ).normalize();
+	rollBone( arm.upper, tmpV2, arm.roll * SHOULDER_ROLL );
+	readForearm( arm );
+
+	const roll = arm.roll * ( 1 - SHOULDER_ROLL );
+	handQ.premultiply( rollQ.setFromAxisAngle( axis, roll ) );
+	handQ.premultiply( leanWrist( arm, facing.set( 0, 1, 0 ).applyQuaternion( handQ ) ) );
+	rollBone( arm.fore, axis, roll * FOREARM_ROLL );
+	foreQ.premultiply( rollQ );
+	arm.hand.quaternion.copy( foreQ ).invert().multiply( handQ );
+
+}
+
 function solveArms() {
 
 	scene.updateMatrixWorld( true );
 	for ( const side of [ 'L', 'R' ] ) {
 
 		const arm = arms[ side ];
-		if ( ! arm.pointing ) continue;
+		if ( ! arm.solve ) continue;
 		// Solving from rest every frame keeps the elbow bend deterministic
-		for ( let i = 0; i < 2; i ++ ) arm.links[ i ].quaternion.copy( arm.restQuats[ i ] );
+		for ( const [ bone, rest ] of arm.restPose ) bone.quaternion.copy( rest );
 		arm.upper.updateMatrixWorld( true );
 		ikSolver.updateOne( arm.chain );
+		orientPaw( arm );
 
 	}
 

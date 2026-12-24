@@ -180,7 +180,21 @@ Point at a scratch database with `SQL_DATABASE=/tmp/x.sqlite3` rather than using
 which is a real local dev database.
 
 The 3D avatar is generated, not hand-modelled — `data/blender_scripts/build_avatar.py` rebuilds
-`semprini_avatar.glb` from `data/Semprini.blend`. `data/Semprini_sculpt.blend` is a terminal
+`semprini_avatar.glb` and `data/Semprini_rigged.blend` from `data/Semprini.blend` (about a minute):
+
+```bash
+blender -b data/Semprini.blend --factory-startup --python data/blender_scripts/build_avatar.py \
+  -- data/Semprini_rigged.blend app/static/models/glb/semprini_avatar.glb
+```
+
+Only the head comes from the source model. `teddy_body.py` sculpts the body and paws,
+`teddy_paint.py` colours them to match the head's baked light, and `teddy_fur.py` grows the fur
+(its constants at the top set how coarse or smooth it is). Hand edits to `Semprini_rigged.blend`
+are lost on the next build. The joint positions are frozen: `avatar.js` authors its gestures, and
+which way each paw faces (`palm`, `fingers`), against them. Blender's preview lighting is not the
+site's, so judge changes to colour or materials in the browser.
+
+`data/Semprini_sculpt.blend` is a terminal
 branch for hand-sculpting and is *not* regenerable from it.
 
 ## Key docs
