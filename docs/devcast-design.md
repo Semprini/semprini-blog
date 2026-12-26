@@ -33,7 +33,7 @@ These drive most of the decisions below.
 | `EntryPageServe` routes via `site.root_page.specific.route(...)` then `page.serve(...)` | [views.py](.venv/lib/python3.14/site-packages/puput/views.py#L44-L50) | The specific subclass is served, so `/YYYY/MM/DD/slug/` URLs work unchanged for subclasses |
 | `EntryAbstract.clean()` requires `body` or `markdown_body`; `save()` renders `markdown_body` → `body` | [abstracts.py](.venv/lib/python3.14/site-packages/puput/abstracts.py#L151-L159) | Markdown is the established authoring path; new blocks should offer `MarkdownBlock` for consistency |
 | `Reaction`/`Comment` key on a plain `entry_page_id = IntegerField` | [models.py](app/feedback/models.py#L29) | Comments and reactions work on the new types with **zero changes** |
-| Avatar exposes `window.__avatarDebug.speak(amplitude)` and `setExpression(partial)` | [avatar.js](app/static/js/avatar.js#L206-L228) | A `speak()` hook already exists — client-side amplitude lipsync is nearly free |
+| Avatar exposes `window.sempriniAvatar.setSpeech(source)` and `setExpression(partial)` | [avatar.js](app/static/js/avatar.js) | Anything that can produce mouth poses can make it talk (§5.6) |
 | three.js is vendored under `app/static/js/three.js/` and wired with an import map in [base.html](app/templates/puput/base.html#L46-L55) | | A GLB/model-viewer block for project pages costs no new dependencies |
 | No Celery, no broker, no management commands anywhere in the repo | | Do **not** introduce a broker; use a DB-backed job table drained by a small worker container |
 | `STORAGES` already points media at S3 with `public-read` and `max-age=86400` | [base.py](app/settings/base.py#L200-L215) | Rendered audio uses the default storage; content-addressed filenames let us cache forever |
@@ -343,7 +343,9 @@ flowchart LR
 per script segment, measure each clip's duration, then concatenate. Cue boundaries are then
 exact *by construction* and work with **any** engine, including future local models that expose
 no timing API. Engines that do return timings (ElevenLabs `with-timestamps`) additionally
-populate `words` for word-level highlighting and viseme derivation.
+populate `words` for word-level highlighting and viseme derivation. Clips are decoded to PCM
+before they are measured: an MP3's stated length includes encoder padding that joining drops, and
+timing cues off it put every section about 35 ms later than the last.
 
 **One clip per block, not per sentence** (decided). A block is the unit the reader clicks and the
 unit the highlight moves over, so it is also the unit of synthesis — and it is the *largest* unit
@@ -483,20 +485,23 @@ request:
 
 ### 5.6 Avatar lipsync
 
-Staged, because the avatar API already gives us a cheap first step:
-
-- **Phase 4 (amplitude).** `AudioContext` → `MediaElementSource` → `AnalyserNode`; per frame,
-  compute RMS, smooth it, call `window.__avatarDebug.speak(rms)`. The existing
-  `speak(amplitude)` hook in [avatar.js](app/static/js/avatar.js#L225) already drives the mouth
-  scale, so this works today with no avatar changes. Add `setExpression` nudges on
-  `CalloutBlock`/`QuoteBlock` cues for a bit of life.
-- **Phase 5 (visemes).** Promote the debug object to a real module API —
-  `import { speak, setViseme, setExpression } from './avatar.js'` — and add a viseme→mouth-shape
-  map (Preston Blair set: AA, E, I, O, U, MBP, FV, L, WQ, etc.) driven by the precomputed
-  `visemes` track. Generated offline in the worker from `words` + a grapheme-to-phoneme pass
-  (`g2p-en` or the phoneme output of the local TTS model, which usually exposes it directly).
-  Precomputing keeps the client cheap and makes the mouth *anticipate* sounds correctly, which
-  amplitude alone can never do.
+- **Lip-sync from the words** (built). [lipsync.js](app/static/js/lipsync.js) turns the cue
+  track's `words` into a curve of mouth poses in the browser: spelling → sounds by a short rule
+  list plus a table of common irregular words, the sounds spread over the time each word takes,
+  and consonants shaped by the vowel beside them. `audioblog.js` hands the avatar a function,
+  `setSpeech( () => lips.at( audio.currentTime ) )`, so seeking and playback speed need no
+  handling. It runs about 40 ms ahead of the voice on purpose, as real lips do.
+  This replaced two plans. Amplitude (`AnalyserNode`) needs CORS on the S3 audio and can only
+  react to a sound, never shape it. A precomputed `visemes` track from a real
+  grapheme-to-phoneme pass would guess vowels better, but at the size the avatar is drawn the
+  shapes that read (lips shut, lip under teeth, round, wide) are the ones spelling gets right, and
+  this needs no re-rendering. `Rendition.visemes` stays unused; `Lipsync` is the place to read it.
+- **The mouth** (built) is cut into the model by
+  [teddy_mouth.py](data/blender_scripts/teddy_mouth.py): a `Jaw` bone that carries the lower lip
+  and chin, a `Tongue` bone, and five lip shapes exported as morph targets (`Mouth.Rest`, `.Wide`,
+  `.Round`, `.Upper`, `.Tuck`). His small slanting, faintly unimpressed mouth is part of the
+  character: it is `Mouth.Rest`, and he returns to it whenever he is not speaking. Speech is
+  meant to be a little exaggerated; the poses are the `SOUNDS` table in `lipsync.js`.
 - **Avatar utterances.** A `Utterance` snippet (`key`, `text`, `trigger`, `voice`) reuses the
   same `Rendition` pipeline with `page=None`. Triggers: home-page greeting, empty search
   results, 404, first visit to a project page. This is why `Rendition.page` is a nullable FK to
@@ -517,9 +522,8 @@ Staged, because the avatar API already gives us a cheap first step:
   for a few random seconds - with a cooldown afterwards, so it returns to the talk even if the
   reader parks the pointer there. Gestures are authored as hand positions in model space and
   aimed through the existing IK; the frame is only as wide as the body, so they stay inside
-  x -0.95..+0.75 and a point at an off-screen section is pulled back to the frame edge. Mouth
-  shapes (from the phase-4 amplitude hook below) and walking between marks slot into the same
-  state machine later. See [avatar.js](app/static/js/avatar.js#L262-L410).
+  x -0.95..+0.75 and a point at an off-screen section is pulled back to the frame edge. Walking
+  between marks slots into the same state machine later. See [avatar.js](app/static/js/avatar.js#L262-L410).
 - **The avatar falls silent during narration** (decided). Utterances and page narration share one
   mouth, so they need one owner: `audioblog.js` claims an exclusive `avatar-audio` lock for the
   lifetime of the page whenever a rendition is present. The utterance scheduler checks the lock
@@ -863,8 +867,8 @@ they ship containing a download link that the viewer replaces only once a model 
 | 1 | `DevProjectPage`, `ChangelogEntry`, `DevProjectIndexPage`, templates, foldable history | Ships standalone value |
 | 2 | `AudioEntryPage` with **manually uploaded** audio + hand-authored cues in the admin | Proves the player and highlighting without touching TTS |
 | 3 | `Voice` (per site), `Rendition`, `RenderJob`, `render_narrations` + `rerender_narrations` commands, `narrator` service, ElevenLabs engine, publish hook | The automation |
-| 4 | Amplitude lipsync via the existing `speak()` hook | ~40 lines |
-| 5 | Viseme track, avatar module API, `Utterance` snippets | |
+| 4 | Lip-sync from the word timings (built, §5.6) | |
+| 5 | `Utterance` snippets | |
 | 6 | `LocalHTTPEngine` + voice-clone sidecar; re-render sweep | Settings change only |
 | 7 | Per-category podcast feeds (`CategoryPodcast` snippet); extract `wagtail-devcast` | |
 | 8 | `Diagram` snippet + sanitiser + indexer, `DiagramBlock`, `diagram.js` | Independent of 4-7; the scroll driver needs nothing, the narration driver needs phase 3 |

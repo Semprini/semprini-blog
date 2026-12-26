@@ -45,13 +45,19 @@ def reset():
     lids()
     mouth()
 
-# rest: lids retracted, mouth interior retracted (as JS will hold them)
+# rest: lids retracted, mouth in its resting shape (as JS will hold them)
 def lids(l=0.06, r=0.06):
     pb["Lid.L"].scale.y = l
     pb["Lid.R"].scale.y = r
 
-def mouth(open_=0.05, wide=0.4):
-    pb["Mouth"].scale = (wide, open_, 1.0)
+def mouth(jaw=0.0, tongue=0.0, **lips):
+    """The same controls avatar.js has: jaw and tongue 0..1, and any of the lip shapes."""
+    lips = lips or {"Rest": 1.0}
+    for key in bpy.data.objects["SempriniAvatar"].data.shape_keys.key_blocks[1:]:
+        key.value = lips.get(key.name.split(".")[1], 0.0)
+    for name, angle in (("Jaw", 20 * jaw), ("Tongue", -24 * tongue)):
+        pb[name].rotation_mode = "XYZ"
+        pb[name].rotation_euler = (math.radians(angle), 0, 0)
 
 reset()
 shot("01_rest_lids_open")
@@ -95,9 +101,13 @@ shot("09_earL_rotX-50")
 
 # mouth
 reset()
-mouth(1.0, 1.0)
+mouth(1.0, 0.4, Wide=0.62, Upper=0.75)
 shot("10_mouth_open")
 
 reset()
-mouth(0.5, 1.3)
+mouth(0.24, Wide=1.0, Upper=0.55)
 shot("11_mouth_wide")
+
+reset()
+mouth(0.1, Round=1.0)
+shot("12_mouth_round")

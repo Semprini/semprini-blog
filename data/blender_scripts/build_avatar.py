@@ -22,6 +22,7 @@ from mathutils.bvhtree import BVHTree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import teddy_body
 import teddy_fur as fur
+import teddy_mouth as mouth
 import teddy_paint as paint
 
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -50,6 +51,7 @@ WEB_TEX_SIZE = 1024     # textures in the GLB: the blog draws him under 700 devi
 LID_BAND = 0.955        # the body is unwrapped below this v; the eyelids are painted above it
 LID_CELL = {"L": (0.02, 0.10), "R": (0.14, 0.22)}      # u range of each eyelid in that band
 BROW_CELL = (0.26, 0.30)                # and of the brows, which are one plain colour
+MOUTH_CELL = {"lining": (0.34, 0.46), "teeth": (0.50, 0.62), "tongue": (0.66, 0.74)}      # and the inside of the mouth
 PIT_AO = 0.72
 BROW_INSET = 0.012      # how far the brows stand off the forehead they slide over
 PAD_COLOUR = Vector((0.62, 0.215, 0.105))   # felt, a lighter shade of the nose
@@ -66,10 +68,6 @@ EYE = {  # painted-on eye patches on the head dome: x0, x1, z_top, z_bot
 }
 LID_INSET = 0.014       # eyelid patch offset in front of the surface
 LID_NX, LID_NZ = 11, 9
-MOUTH_C = Vector((-0.213, -0.672, -0.558))   # small dark indent shell centroid (lip line)
-MOUTH_W, MOUTH_H = 0.085, 0.045              # open-mouth patch half extents; chin ends ~0.09 below the lip
-MOUTH_INSET = 0.012
-MOUTH_NX, MOUTH_NZ = 11, 7
 EAR_R_PIVOT = Vector((-0.47, -0.05, 0.75))   # up ear: root where the cup leaves the dome
 EAR_R_TIP = Vector((-0.56, -0.04, 0.98))
 EAR_L_PIVOT = Vector((0.45, -0.03, 0.62))    # folded ear: root at the side of the head
@@ -222,22 +220,6 @@ def add_fur_nodes(mat, shader):
     return img
 
 body_relief, head_relief = add_fur_nodes(mat_arms, bsdf), add_fur_nodes(mat0, bsdf0)
-
-def flat_material(name, rgb, roughness=0.6):
-    """Untextured material; JS finds the mouth parts by these names."""
-    m = bpy.data.materials.new(name)
-    m.use_nodes = True
-    b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    b.inputs["Base Color"].default_value = (*rgb, 1.0)
-    b.inputs["Roughness"].default_value = roughness
-    m.diffuse_color = (*rgb, 1.0)
-    me.materials.append(m)
-    return len(me.materials) - 1
-
-MOUTH_MASK_MAT = flat_material("mouth_mask", (0.02, 0.005, 0.005))
-MOUTH_CAVITY_MAT = flat_material("mouth_cavity", (0.16, 0.025, 0.02), 0.8)
-MOUTH_TONGUE_MAT = flat_material("mouth_tongue", (0.75, 0.22, 0.25), 0.45)
-MOUTH_TEETH_MAT = flat_material("mouth_teeth", (0.92, 0.9, 0.82), 0.35)
 
 # ---------------------------------------------------------------- the head's light
 def fit_head_light():
@@ -439,6 +421,18 @@ def flatten_brows():
                 resurfaced.add(pos_key(v.co))
 
 flatten_brows()
+
+def open_mouth():
+    """Cut the mouth into the muzzle; see teddy_mouth."""
+    surface = mouth.smooth_skin(bm)
+    mouth.shape_lips(bm)
+    lower, slit = mouth.cut(bm)
+    pts = np.array([v.co[:] for v in lower])
+    resurfaced.update(pos_key(v.co) for v, d in zip(lower, mouth.distance(pts)) if d < 0.24 and v.co.y < -0.5)
+    print(f"mouth: slit through {len(slit)} points, {(mouth.distance(pts) < mouth.REACH).sum()} in the skin around it")
+    return surface, lower, slit
+
+muzzle, below_lips, slit = open_mouth()
 panel_pts = np.vstack([p for p, _f, _n in panels])
 panel_faces, _at = [], 0
 for _p, _f, _n in panels:
@@ -518,19 +512,19 @@ def paint_head():
     flat[idx] += m[:, None] * (LIGHT.fur(n, 0.25) - flat[idx])
     c = flat[idx]
     paint_over_brows(c, p, n)
+    mouth.paint_skin(c, p, n)
     flat[idx] = c
     plain = img.copy()
 
     # Bare: the nose (the only part with blue in it), the eyes (the only black),
-    # and the inside of the mouth. Fur shortens towards the nose.
+    # and the edges of the lips. Fur shortens towards the nose.
     c = flat[idx]
     nose = paint.smoothstep((c[:, 2] / np.maximum(c[:, 0], 1e-3) - 0.03) / 0.05) * (p[:, 1] < -0.68)
     eyes = np.zeros(len(p))
     for x0, x1, z1, z0 in EYE.values():
         r = np.hypot((p[:, 0] - (x0 + x1) / 2) / ((x1 - x0) / 2), (p[:, 2] - (z0 + z1) / 2) / ((z1 - z0) / 2))
         eyes = np.maximum(eyes, paint.smoothstep((1.12 - r) / 0.22) * (n[:, 1] < 0))
-    lips = paint.smoothstep((0.075 - np.linalg.norm(p - np.array(MOUTH_C), axis=1)) / 0.04)
-    grow = (1 - nose) * (1 - eyes) * (1 - lips)
+    grow = (1 - nose) * (1 - eyes) * (1 - mouth.bare(p))
     grow *= 0.35 + 0.65 * paint.smoothstep((np.linalg.norm(p - fur.NOSE, axis=1) - 0.16) / 0.30)
     h = fur.strands(p, n, fur.head_flow(p))
     flat[idx] = fur.tint(c, h, grow)
@@ -879,97 +873,35 @@ body_tex[int((LID_BAND + 0.010) * TEX_SIZE):, int(BROW_CELL[0] * TEX_SIZE):int(B
 build_brow("L")
 build_brow("R")
 
-# ---------------------------------------------------------------- mouth
-# The mouth is a stencil portal (set up in avatar.js): the *mask* is a flat
-# ellipse on the lip line, scaled open by the Mouth bone; wherever the mask is
-# visible the JS draws the *cavity* (a dark bowl recessed into the head), the
-# tongue and the teeth instead of the muzzle. Those interior parts ride with the
-# Head and are modelled at full-open size.
-mouth_zc = MOUTH_C.z - MOUTH_H + 0.01
+# ---------------------------------------------------------------- inside of the mouth
+new_vert_shapes = {}    # BMVert -> {shape name: offset}
 
-mouth_grid, mouth_y = conformal_patch(
-    MOUTH_C.x, mouth_zc, MOUTH_W, MOUTH_H, MOUTH_NX, MOUTH_NZ, MOUTH_INSET,
-    {"Mouth": 1.0}, lambda s, t: (0.5, 0.5), y_clamp=0.04, mat_index=MOUTH_MASK_MAT)
-mouth_bone = (Vector((MOUTH_C.x, mouth_y, mouth_zc + MOUTH_H)),
-              Vector((MOUTH_C.x, mouth_y, mouth_zc - MOUTH_H)))
-
-def tuck(p):
-    """Push a mouth-interior point back (never sideways) until the muzzle covers it.
-
-    The muzzle curves away under the lip, which left the bottom of the bowl hanging out
-    of the chin. The site draws the interior through a stencil, so depth is free there."""
-    hit = bvh.ray_cast(Vector((p.x, -2.0, max(p.z, -0.622))), Vector((0, 1, 0)), 3.0)[0]
-    back = min(max(0.0, hit.y - mouth_y), 0.15) if hit is not None else 0.0
-    q = Vector((p.x, p.y + back + 0.01, p.z))
-    chin = bvh.ray_cast(Vector((q.x, q.y, -0.68)), Vector((0, 0, 1)), 0.2)[0]
-    if chin is not None:
-        q.z = max(q.z, chin.z + 0.004)
-    return q
-
-def add_solid(verts_faces, mat_index, weights):
-    vs = [bm.verts.new(tuck(p)) for p in verts_faces[0]]
-    for v in vs:
-        new_vert_weights[v] = weights
-    for idx in verts_faces[1]:
+def add_inside(kind, part):
+    u0, u1 = MOUTH_CELL[kind]
+    v0, v1 = LID_BAND + 0.014, 0.988
+    vs = []
+    for i, p in enumerate(part.points):
+        v = bm.verts.new(p)
+        new_vert_weights[v] = {part.bone: float(part.jaw[i]), "Head": 1.0 - float(part.jaw[i])}
+        new_vert_shapes[v] = {name: offset[i] for name, offset in part.shapes.items()}
+        vs.append(v)
+    for idx in part.faces:
         try:
             f = bm.faces.new([vs[i] for i in idx])
         except ValueError:
             continue
-        f.material_index = mat_index
-        f.smooth = True
-        for l in f.loops:
-            l[uv_layer].uv = (0.5, 0.5)
-    return vs
+        f.material_index, f.smooth = ARM_MAT_INDEX, True
+        for l, i in zip(f.loops, idx):
+            l[uv_layer].uv = (u0 + (u1 - u0) * part.uv[i][0], v1 - (v1 - v0) * part.uv[i][1])
+    cols = np.arange(int((u0 - 0.012) * TEX_SIZE), int((u1 + 0.012) * TEX_SIZE))
+    rows = np.arange(int((LID_BAND + 0.006) * TEX_SIZE), TEX_SIZE)
+    s_, t_ = np.meshgrid(((cols + 0.5) / TEX_SIZE - u0) / (u1 - u0), (v1 - (rows + 0.5) / TEX_SIZE) / (v1 - v0))
+    body_tex[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1] = mouth.swatch(kind, np.clip(s_, 0, 1), np.clip(t_, 0, 1))
 
-def ellipsoid(centre, rx, ry, rz, nu=16, nv=8, half=False):
-    """UV ellipsoid around `centre`; half=True keeps only the +y half (a bowl
-    opening towards -y, i.e. towards the camera) with its rim in the y=0 plane."""
-    pts, faces = [], []
-    rows = []
-    for j in range(nv + 1):
-        phi = math.pi * j / nv
-        if half:
-            phi = math.pi / 2 * j / nv        # equator (rim) .. pole (back wall)
-        row = []
-        for i in range(nu):
-            th = 2 * math.pi * i / nu
-            p = Vector((math.sin(phi) * math.cos(th) * rx, math.cos(phi) * ry, math.sin(phi) * math.sin(th) * rz))
-            if half:
-                p = Vector((math.cos(phi) * math.cos(th) * rx, math.sin(phi) * ry, math.cos(phi) * math.sin(th) * rz))
-            pts.append(centre + p)
-            row.append(len(pts) - 1)
-        rows.append(row)
-    for j in range(nv):
-        for i in range(nu):
-            a, b = rows[j][i], rows[j][(i + 1) % nu]
-            c, d = rows[j + 1][(i + 1) % nu], rows[j + 1][i]
-            faces.append((a, b, c, d))
-    return pts, faces
-
-# cavity: bowl behind the lip, rim just behind the mask, depth into the head (+y)
-MOUTH_DEPTH = 0.11
-cav_c = Vector((MOUTH_C.x, mouth_y + MOUTH_INSET + 0.002, mouth_zc))
-add_solid(ellipsoid(cav_c, MOUTH_W * 1.15, MOUTH_DEPTH, MOUTH_H * 1.25, 18, 8, half=True),
-          MOUTH_CAVITY_MAT, {"Head": 1.0})
-
-# tongue: flattened ellipsoid resting on the cavity floor, tip a little forward
-tongue_c = Vector((MOUTH_C.x, cav_c.y + MOUTH_DEPTH * 0.45, mouth_zc - MOUTH_H * 0.55))
-tongue = ellipsoid(tongue_c, MOUTH_W * 0.62, MOUTH_DEPTH * 0.42, MOUTH_H * 0.42, 14, 7)
-add_solid(tongue, MOUTH_TONGUE_MAT, {"Head": 1.0})
-
-# teeth: small blocks hanging from the upper rim, just inside the cavity
-tooth_w, tooth_h, tooth_d = MOUTH_W * 0.28, MOUTH_H * 0.42, 0.02
-for k in (-1.55, -0.5, 0.5, 1.55):
-    cx = MOUTH_C.x + k * tooth_w * 1.05
-    x0, x1 = cx - tooth_w / 2, cx + tooth_w / 2
-    y0, y1 = cav_c.y + 0.004, cav_c.y + 0.004 + tooth_d
-    # start below the closed-mouth sliver (mask scale.y 0.05) so a shut mouth is just a dark line
-    z1 = mouth_zc + MOUTH_H * 0.98 - 2 * MOUTH_H * 0.09
-    z0 = z1 - tooth_h
-    box = ([Vector((x0, y0, z0)), Vector((x1, y0, z0)), Vector((x1, y1, z0)), Vector((x0, y1, z0)),
-            Vector((x0, y0, z1)), Vector((x1, y0, z1)), Vector((x1, y1, z1)), Vector((x0, y1, z1))],
-           [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)])
-    add_solid(box, MOUTH_TEETH_MAT, {"Head": 1.0})
+for part in mouth.lining(slit, muzzle):
+    add_inside("lining", part)
+add_inside("teeth", mouth.teeth(muzzle))
+add_inside("tongue", mouth.tongue(muzzle))
 
 bm.verts.index_update()
 bmesh.ops.recalc_face_normals(bm, faces=[f for f in bm.faces if f.material_index >= ARM_MAT_INDEX])
@@ -984,24 +916,34 @@ texn.image = arm_img
 loop_normals = np.empty(len(me.loops) * 3, dtype=np.float32)
 me.corner_normals.foreach_get("vector", loop_normals)
 loop_normals = loop_normals.reshape(-1, 3)
+inside = {v.index for v in new_vert_shapes}
 for l in me.loops:
     k = pos_key(me.vertices[l.vertex_index].co)
-    if k in resurfaced:
+    if k in resurfaced and l.vertex_index not in inside:
         loop_normals[l.index] = head_normals[k]
 me.normals_split_custom_set(loop_normals)
 
 # ---------------------------------------------------------------- vertex groups (weights)
 bone_names = ["Hips", "Torso", "Head", "UpperArm.L", "ForeArm.L", "Hand.L", "UpperArm.R", "ForeArm.R", "Hand.R",
               "Thigh.L", "Shin.L", "Foot.L", "Thigh.R", "Shin.R", "Foot.R",
-              "Ear.L", "Ear.R", "Brow.L", "Brow.R", "Lid.L", "Lid.R", "Mouth"]
+              "Ear.L", "Ear.R", "Brow.L", "Brow.R", "Lid.L", "Lid.R", "Jaw", "Tongue"]
 vgs = {n: mesh_ob.vertex_groups.new(name=n) for n in bone_names}
 
-feature_of = {v.index: name for v, name in feature_vert.items()}
 new_idx_weights = {v.index: w for v, w in new_vert_weights.items()}
+
+# The jaw and the lip shapes work on the head and on the panel that closes it below.
+rest_co = np.array([v.co[:] for v in me.vertices])
+on_head = np.ones(len(rest_co), dtype=bool)
+on_head[[i for i, w in new_idx_weights.items() if i in inside or set(w) != {"Head"}]] = False
+is_lower = mouth.above(rest_co) < 0
+for v, low in below_lips.items():
+    is_lower[v.index] = low
+jaw_share = np.where(on_head, mouth.jaw_weight(rest_co, is_lower), 0.0)
 for v in me.vertices:
     i = v.index
+    jaw = float(jaw_share[i])
     if i in new_idx_weights:
-        for n, w in new_idx_weights[i].items():
+        for n, w in (new_idx_weights[i] if jaw < 1e-3 else {"Head": 1 - jaw, "Jaw": jaw}).items():
             if w > 1e-4:
                 vgs[n].add([i], w, "REPLACE")
         continue
@@ -1011,9 +953,26 @@ for v in me.vertices:
     w_ear = max(w_l, w_r)
     if w_ear > 1e-3:
         vgs["Ear.L" if w_l >= w_r else "Ear.R"].add([i], w_ear, "REPLACE")
-    if 1 - w_ear > 1e-3:
-        vgs["Head"].add([i], 1 - w_ear, "REPLACE")
+    if jaw > 1e-3:
+        vgs["Jaw"].add([i], jaw, "REPLACE")
+    if 1 - w_ear - jaw > 1e-3:
+        vgs["Head"].add([i], 1 - w_ear - jaw, "REPLACE")
 
+def add_shapes():
+    """The lip shapes, as shape keys here and morph targets in the GLB."""
+    mesh_ob.shape_key_add(name="Basis", from_mix=False)
+    for name in mouth.SHAPES:
+        move = np.zeros_like(rest_co)
+        move[on_head] = mouth.shape(name, rest_co[on_head], is_lower[on_head], muzzle)
+        for v, offsets in new_vert_shapes.items():
+            move[v.index] = offsets[name]
+        move[np.linalg.norm(move, axis=1) < 2e-4] = 0
+        key = mesh_ob.shape_key_add(name=name, from_mix=False)
+        key.points.foreach_set("co", (rest_co + move).astype(np.float32).ravel())
+        print(f"{name}: moves {np.count_nonzero(move.any(1))} points up to {np.linalg.norm(move, axis=1).max():.3f}")
+        key.value = 1.0 if name == "Mouth.Rest" else 0.0
+
+add_shapes()
 bm.free(); bm_tri.free()
 
 # ---------------------------------------------------------------- armature
@@ -1063,9 +1022,8 @@ for side in ("L", "R"):
 look = Vector((-0.05, -1.6, -0.2))
 bone("LookTarget", look, look + Vector((0, 0, 0.12)), "Torso", deform=False)
 
-# Face bones, all children of Head. Brow and Mouth bones point straight down
-# (-Z) so their glTF local axes line up with world axes for simple JS control:
-# scale.y = along the bone, position offsets in Head space.
+# Face bones, all children of Head. Brow bones point straight down (-Z) so their glTF
+# local axes line up with world axes for simple JS control: position offsets in Head space.
 bone("Ear.R", EAR_R_PIVOT, EAR_R_TIP, "Head")
 bone("Ear.L", EAR_L_PIVOT, EAR_L_TIP, "Head")
 for side in ("L", "R"):
@@ -1075,7 +1033,9 @@ brow_c = {"R": Vector((-0.28, -0.30, 0.49)), "L": Vector((0.13, -0.29, 0.42))}
 for side in ("L", "R"):
     c = brow_c[side]
     bone(f"Brow.{side}", c, c + Vector((0, 0, -0.1)), "Head")
-bone("Mouth", mouth_bone[0], mouth_bone[1], "Head")
+# The jaw opens by turning about its own X, which runs across the face; so does the tongue.
+for name, (h, t), parent in (("Jaw", (mouth.HINGE, mouth.CHIN), "Head"), ("Tongue", mouth.TONGUE, "Jaw")):
+    bone(name, h, t, parent).align_roll(Vector((1, 0, 0)).cross(t - h))
 
 bpy.ops.object.mode_set(mode="POSE")
 pb = rig.pose.bones
@@ -1114,11 +1074,10 @@ mod.object = rig
 mod.use_vertex_groups = True
 
 # ---------------------------------------------------------------- save + export
-# Open the eyes and shut the mouth for whoever opens the file. The rest pose, which is
-# what gets exported, has them the other way round, at full size.
+# Open the eyes for whoever opens the file. The rest pose, which is what gets exported,
+# has them shut.
 for side in ("L", "R"):
     pb[f"Lid.{side}"].scale = (0.001, 0.001, 0.001)
-pb["Mouth"].scale = (0.001, 0.001, 0.001)
 
 scene.view_settings.view_transform = "Standard"        # AgX washes the yellows out
 bpy.context.preferences.filepaths.save_version = 0      # git keeps the old ones, not .blend1
@@ -1153,7 +1112,10 @@ bpy.ops.export_scene.gltf(
     filepath=OUT_GLB,
     export_format="GLB",
     use_selection=True,
-    export_apply=True,
+    export_apply=False,             # applying modifiers would drop the lip shapes
+    export_morph=True,
+    export_morph_normal=False,
+    export_try_sparse_sk=True,
     export_yup=True,
     export_skins=True,
     export_def_bones=False,

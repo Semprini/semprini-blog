@@ -5,6 +5,8 @@
 // readable HTML. If the cue track is missing or malformed, nothing is shown and
 // the article still reads.
 
+import { Lipsync } from './lipsync.js';
+
 const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const MANUAL_SCROLL_GRACE_MS = 4000;
 
@@ -111,6 +113,7 @@ function start() {
 	let current = -1;
 	let lastManualScroll = 0;
 	let walking = false;      // does the avatar follow the narration yet?
+	const lips = new Lipsync( track.words );
 
 	// Called on every section change, so the avatar walks down the page with the
 	// narration. It is only asked to move once playback has started: before that
@@ -119,6 +122,14 @@ function start() {
 
 		if ( ! walking || current < 0 ) return;
 		avatar()?.pinTo( cues[ current ].el, { content, avoid: root } );
+
+	}
+
+	// Asked every frame while playing. The words are timed against the audio itself, so
+	// seeking and playback speed need no handling; while it is buffering there is no voice.
+	function mouthPose() {
+
+		return audio.seeking || audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA ? null : lips.at( audio.currentTime );
 
 	}
 
@@ -221,12 +232,18 @@ function start() {
 		walking = true;
 		walkAvatar();
 		avatar()?.setPresenting( true );
+		avatar()?.setSpeech( mouthPose );
 
 	} );
 	// Pausing leaves the avatar standing where it is - that is still the place
 	// the reader stopped at - but it stops presenting, because it has stopped
 	// talking. The end of the narration hands it back to the header.
-	audio.addEventListener( 'pause', () => avatar()?.setPresenting( false ) );
+	audio.addEventListener( 'pause', () => {
+
+		avatar()?.setPresenting( false );
+		avatar()?.setSpeech( null );
+
+	} );
 	audio.addEventListener( 'ended', () => {
 
 		report( 'narration-finished' );

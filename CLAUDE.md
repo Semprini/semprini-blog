@@ -212,7 +212,9 @@ blender -b data/Semprini.blend --factory-startup --python data/blender_scripts/b
 
 Only the head comes from the source model. `teddy_body.py` sculpts the body and paws,
 `teddy_paint.py` colours them to match the head's baked light, and `teddy_fur.py` grows the fur
-(its constants at the top set how coarse or smooth it is). Hand edits to `Semprini_rigged.blend`
+(its constants at the top set how coarse or smooth it is). `teddy_mouth.py` cuts the mouth: a jaw,
+a tongue and five lip shapes, which `lipsync.js` drives from a narration's word timings. His small
+slanting mouth at rest is part of the character, so check it survives any change there. Hand edits to `Semprini_rigged.blend`
 are lost on the next build. The joint positions are frozen: `avatar.js` authors its gestures, and
 which way each paw faces (`palm`, `fingers`), against them. Blender's preview lighting is not the
 site's, so judge changes to colour or materials in the browser.

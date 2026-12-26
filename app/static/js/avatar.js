@@ -45,7 +45,7 @@ const REDUCED_MOTION = window.matchMedia( '(prefers-reduced-motion: reduce)' ).m
 // their slides and the room, points out each new section as it arrives, and
 // talks with its hands in between. A pointer coming close interrupts all of it
 // for a few seconds, then it picks the presentation back up.
-// Still to come: mouth shapes off the narration audio, and walking between marks.
+// Its mouth follows the words: see setSpeech(). Still to come: walking between marks.
 const PRESENT_NEAR = 90;                       // px around the canvas that counts as "close"
 const PRESENT_ATTENTION_MS = [ 2200, 6000 ];   // how long the pointer holds its attention
 const PRESENT_COOLDOWN_MS = 4000;              // ... and how long before it can take it again
@@ -163,6 +163,14 @@ const geo = { section: null, bar: null, scrollY: 0, linkVisible: false };
 const LID_HIDE = 0.02;      // a lid less closed than this is not drawn: even flat it leaves a sliver by the brow
 const LID_LEAN = 0.3;       // radians a barely lowered lid tips forward, to clear the bulge of the eye
 const BREATH_PERIOD = 4.2;
+const JAW_OPEN = THREE.MathUtils.degToRad( 20 );     // the jaw's swing at jaw = 1
+const TONGUE_LIFT = THREE.MathUtils.degToRad( 24 );
+const MOUTH_RATE = 45;      // 1/s: only takes the corners off, the poses are already smooth
+// The mouth's own state: the jaw and tongue bones, and the model's lip shapes, 0..1 each.
+// At rest it is the small slanting mouth he always wears.
+const MOUTH_REST = { jaw: 0, tongue: 0, rest: 1, wide: 0, round: 0, upper: 0, tuck: 0 };
+const LIP_SHAPES = { rest: 'Mouth.Rest', wide: 'Mouth.Wide', round: 'Mouth.Round', upper: 'Mouth.Upper', tuck: 'Mouth.Tuck' };
+const mouth = { now: { ...MOUTH_REST }, meshes: [], jaw: null, tongue: null };
 const expr = {
 	blink: { L: 0, R: 0 },          // 0 open .. 1 closed (target)
 	blinkNow: { L: 0, R: 0 },       // eased
@@ -172,8 +180,6 @@ const expr = {
 	browRaiseNow: 0,
 	ear: { L: { flick: 0, tilt: 0 }, R: { flick: 0, tilt: 0 } },       // target, radians
 	earNow: { L: { flick: 0, tilt: 0 }, R: { flick: 0, tilt: 0 } },
-	mouthOpen: 0, mouthWide: 0,     // speech: 0..1 each
-	mouthOpenNow: 0, mouthWideNow: 0,
 };
 // Ear expression offsets are bone-local XYZ eulers (radians), matching the Blender
 // pose tests: X ~ flick forward/back, Z ~ side tilt.
@@ -181,17 +187,17 @@ let nextBlinkAt = 2.0;
 let blinkPhase = { L: 0, R: 0 };   // >0 while a blink is in flight (seconds)
 let nextEarEventAt = 3.0;
 let earEvent = null;               // { side, kind, t0, dur }
-let speechAmp = 0;                 // driven by speak(); 0 = silent
+let speech = null;                 // () => mouth pose while something is being said: see setSpeech()
 
 init();
 
 // Public hooks. audioblog.js owns where the avatar stands while a page is being
 // read aloud; the rest of its behaviour stays pointer-driven.
-window.sempriniAvatar = { pinTo, unpin, setPresenting, speak, setExpression };
+window.sempriniAvatar = { pinTo, unpin, setPresenting, setSpeech, setExpression };
 
 function init() {
 
-	renderer = new THREE.WebGLRenderer( { antialias: true, alpha: true, stencil: true } );
+	renderer = new THREE.WebGLRenderer( { antialias: true, alpha: true } );
 	renderer.toneMapping = THREE.ACESFilmicToneMapping;
 	container.appendChild( renderer.domElement );
 
@@ -356,7 +362,7 @@ function presenting() {
 // blinking are all that is left, and they read fine at REST_FPS.
 function resting( now ) {
 
-	return ! presenting() && ! hoverLink && ! pointerInHotzone && ! armsMoving
+	return ! presenting() && ! speech && ! hoverLink && ! pointerInHotzone && ! armsMoving
 		&& now - lastPointerTime > IDLE_AFTER_MS && now > awakeUntil;
 
 }
@@ -586,7 +592,6 @@ function onModelLoaded( gltf ) {
 
 	// Skinned meshes are frustum-culled by their rest-pose bounds; disable so posed arms never vanish.
 	for ( const m of skinnedMeshes ) m.frustumCulled = false;
-	setupMouthPortal( skinnedMeshes );
 
 	// GLTFLoader sanitises node names: Blender's "Hand.L" arrives as "HandL".
 	const bones = skinned.skeleton.bones;
@@ -599,8 +604,8 @@ function onModelLoaded( gltf ) {
 	torsoRestQuat = torso.quaternion.clone();
 	torsoRestPos = torso.position.clone();
 
-	// Face bones: Brow and Mouth were authored pointing straight down, so their local +Y
-	// is world down. Lid runs down the slope of the eye; scale.y draws the lid along it.
+	// Face bones: Brow was authored pointing straight down, so its local +Y is world down.
+	// Lid runs down the slope of the eye; scale.y draws the lid along it.
 	for ( const side of [ 'L', 'R' ] ) {
 
 		const lid = bone( `Lid${ side }` );
@@ -616,8 +621,10 @@ function onModelLoaded( gltf ) {
 
 	}
 
-	face.mouth = bone( 'Mouth' );
-	face.mouth.scale.set( 0.4, 0.05, 1 );
+	// Jaw and Tongue turn about their own X, which runs across the face.
+	for ( const name of [ 'Jaw', 'Tongue' ] ) mouth[ name.toLowerCase() ] = { bone: bone( name ), rest: bone( name ).quaternion.clone() };
+	mouth.meshes = skinnedMeshes.filter( ( m ) => m.morphTargetDictionary );
+	setMouth();
 
 	const iks = [];
 	for ( const side of [ 'L', 'R' ] ) {
@@ -665,12 +672,12 @@ function onModelLoaded( gltf ) {
 
 	ikSolver = new CCDIKSolver( skinned, iks );
 	window.__avatarDebug = {
-		arms, head, ikSolver, lookPoint, linkPoint, cursorPoint, camera, scene, renderer, face, expr,
+		arms, head, ikSolver, lookPoint, linkPoint, cursorPoint, camera, scene, renderer, face, expr, mouth,
 		get inHot() { return pointerInHotzone; },
 		get link() { return hoverLink; },
 		get lookAtCamera() { return lookAtCamera; },
 		present, GESTURES,
-		speak, setExpression, pinTo, unpin, setPresenting,
+		setSpeech, setExpression, pinTo, unpin, setPresenting,
 	};
 	needsRender = true;
 
@@ -683,55 +690,13 @@ function setExpression( partial ) {
 
 }
 
-// Drive the mouth from an amplitude in 0..1 (e.g. from audio analysis); 0 closes it.
-function speak( amplitude ) {
+// Give the mouth something to say. `source` is asked every frame for a pose, an object with
+// any of MOUTH_REST's keys (lipsync.js makes them from a narration), and may return null
+// while it has nothing to say. Pass null when it is finished, and the mouth goes to rest.
+function setSpeech( source ) {
 
-	speechAmp = Math.max( 0, Math.min( 1, amplitude ) );
-
-}
-
-// The mouth is a stencil portal: the mask ellipse (scaled by the Mouth bone) is
-// drawn invisibly after the body, writing stencil=1 only where it is the nearest
-// surface. The cavity then draws through that stencil ignoring the muzzle's
-// depth, so the bowl appears recessed into the head; tongue and teeth depth-test
-// against the cavity. Anything really in front of the mouth (a paw) still
-// occludes it because the mask failed the depth test there.
-function setupMouthPortal( meshes ) {
-
-	const byMat = {};
-	for ( const m of meshes ) byMat[ m.material.name ] = m;
-	const mask = byMat.mouth_mask, cavity = byMat.mouth_cavity;
-	if ( ! mask || ! cavity ) return;
-
-	mask.renderOrder = 10;
-	Object.assign( mask.material, {
-		colorWrite: false, depthWrite: false, side: THREE.DoubleSide,
-		stencilWrite: true, stencilRef: 1, stencilFunc: THREE.AlwaysStencilFunc,
-		stencilZPass: THREE.ReplaceStencilOp, stencilZFail: THREE.KeepStencilOp, stencilFail: THREE.KeepStencilOp,
-	} );
-
-	cavity.renderOrder = 11;
-	Object.assign( cavity.material, {
-		side: THREE.DoubleSide, depthFunc: THREE.AlwaysDepth, depthWrite: true,
-		stencilWrite: true, stencilRef: 1, stencilFunc: THREE.EqualStencilFunc,
-		stencilZPass: THREE.KeepStencilOp, stencilZFail: THREE.KeepStencilOp, stencilFail: THREE.KeepStencilOp,
-		envMapIntensity: 0.25,
-	} );
-
-	for ( const name of [ 'mouth_tongue', 'mouth_teeth' ] ) {
-
-		const part = byMat[ name ];
-		if ( ! part ) continue;
-		part.renderOrder = 12;
-		Object.assign( part.material, {
-			stencilWrite: true, stencilRef: 1, stencilFunc: THREE.EqualStencilFunc,
-			stencilZPass: THREE.KeepStencilOp, stencilZFail: THREE.KeepStencilOp, stencilFail: THREE.KeepStencilOp,
-			envMapIntensity: 0.5,
-		} );
-
-	}
-
-	for ( const m of Object.values( byMat ) ) m.material.needsUpdate = true;
+	speech = source;
+	wake();
 
 }
 
@@ -974,16 +939,25 @@ function updateFace( dt, breath ) {
 
 	}
 
-	// mouth: explicit expression or speech amplitude
-	const open = Math.max( expr.mouthOpen, speechAmp );
-	const wide = Math.max( expr.mouthWide, speechAmp * 0.5 );
-	expr.mouthOpenNow = ease( expr.mouthOpenNow, open, 22, dt );
-	expr.mouthWideNow = ease( expr.mouthWideNow, wide, 14, dt );
-	face.mouth.scale.set(
-		THREE.MathUtils.lerp( 0.4, 1.3, expr.mouthWideNow ),
-		THREE.MathUtils.lerp( 0.05, 1.0, expr.mouthOpenNow ),
-		1
-	);
+	const pose = speech && speech();
+	const rate = pose ? MOUTH_RATE : 12;        // falling silent is unhurried
+	for ( const key in mouth.now ) mouth.now[ key ] = ease( mouth.now[ key ], ( pose || MOUTH_REST )[ key ] ?? 0, rate, dt );
+	setMouth();
+
+}
+
+function setMouth() {
+
+	const { now, jaw, tongue, meshes } = mouth;
+	tmpQ.setFromEuler( tmpE.set( now.jaw * JAW_OPEN, 0, 0 ) );
+	jaw.bone.quaternion.copy( jaw.rest ).multiply( tmpQ );
+	tmpQ.setFromEuler( tmpE.set( - now.tongue * TONGUE_LIFT, 0, 0 ) );
+	tongue.bone.quaternion.copy( tongue.rest ).multiply( tmpQ );
+	for ( const mesh of meshes ) {
+
+		for ( const key in LIP_SHAPES ) mesh.morphTargetInfluences[ mesh.morphTargetDictionary[ LIP_SHAPES[ key ] ] ] = now[ key ];
+
+	}
 
 }
 

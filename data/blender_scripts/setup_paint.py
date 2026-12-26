@@ -215,11 +215,10 @@ scene.view_settings.view_transform = "Standard"   # see the colour you actually 
 print("engine", scene.render.engine)
 
 # ---------------------------------------------------------------- pose to match the site
-# avatar.js retracts the lid patches and shuts the mouth mask at rest. Left at
-# their rest size they sit right over the eyes and lips, hiding both.
+# avatar.js retracts the lid patches at rest. Left at their rest size they sit right over
+# the eyes, hiding them. The mouth is already at rest: the file holds "Mouth.Rest" at 1.
 for side in ("L", "R"):
     rig.pose.bones[f"Lid.{side}"].scale.y = 0.06
-rig.pose.bones["Mouth"].scale = (0.4, 0.05, 1.0)
 
 # ---------------------------------------------------------------- tool + viewport
 ts = scene.tool_settings

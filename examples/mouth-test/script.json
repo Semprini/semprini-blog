@@ -1,0 +1,32 @@
+{
+  "title": "Mouth test",
+  "slug": "mouth-test",
+  "voice": {
+    "key": "semprini-brittish",
+    "label": "Semprini Brittish",
+    "engine_voice_id": "GrVxA7Ub86nJH91Viyiv",
+    "speed": 1.08,
+    "stability": 0.2,
+    "similarity_boost": 0.8,
+    "style": 0.7,
+    "use_speaker_boost": true
+  },
+  "sections": [
+    {
+      "id": "6d6f7574-6800-4000-8000-000000000001",
+      "text": "Hello. This is Semprini, testing his mouth. I am not impressed so far."
+    },
+    {
+      "id": "6d6f7574-6800-4000-8000-000000000002",
+      "text": "Father. Cheese. Moon. Goat. Five. Church. Lolly. Mummy."
+    },
+    {
+      "id": "6d6f7574-6800-4000-8000-000000000003",
+      "text": "Peter Piper picked five fluffy wolves, who would all love a very loud yawn. Wow!"
+    },
+    {
+      "id": "6d6f7574-6800-4000-8000-000000000004",
+      "text": "Now, wait for it... Thank you. That will be all."
+    }
+  ]
+}
