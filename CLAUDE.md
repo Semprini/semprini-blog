@@ -74,7 +74,8 @@ This runs the uploader inside the freshly built image, which holds both the stat
 4. **The host is authoritative for secrets and data.** `.env.prod`, `.env.prod.db`,
    `.env.narrator`, `data/postgres18_data/`, `data/media/`, `data/backup/` are excluded from the sync. Pushing
    the laptop's copies over them reverts rotated credentials or destroys live data.
-5. `manage.py check` reports **8 pre-existing treebeard/puput warnings**. They are not yours.
+5. `manage.py check` should report **no issues**. The 8 treebeard/puput warnings it used to show went
+   away with Wagtail 7.4.5, so a new one is yours.
 
 ### Verifying a deploy
 

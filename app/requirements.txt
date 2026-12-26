@@ -1,6 +1,6 @@
 gunicorn
 django
-wagtail==7.4.2
+wagtail==7.4.5
 psycopg2-binary
 django-el-pagination @ git+https://github.com/shtalinberg/django-el-pagination.git
 django-colorful
