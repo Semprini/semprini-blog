@@ -138,6 +138,48 @@ class VoxCPMTests(SimpleTestCase):
             with self.subTest(words), self.assertRaises(EngineError):
                 self.engine().synthesize("Hello", self.voice)
 
+    def test_brackets_are_read_as_commas_but_the_page_keeps_its_own_words(self):
+        text = "Is it logical? (tag it) Use storage (DuckLake, Iceberg too) is time travel (ha)."
+        said = "Is it logical? tag it, Use storage, DuckLake, Iceberg too, is time travel, ha."
+        words = [[i, i + 0.5, word] for i, word in enumerate(said.split())]
+        answer = self.answer(audio_base64="bXAz", duration_s=20.0, words=words)
+        self.post.side_effect = [self.token(), answer]
+        clip = self.engine().synthesize(text, self.voice)
+
+        self.assertEqual(self.post.call_args.kwargs["json"]["input"], said)
+        self.assertEqual([word for _start, _end, word in clip.words], text.split())
+
+    def take(self, audio, words):
+        return self.answer(
+            audio_base64=base64.b64encode(audio).decode(), duration_s=60.0, words=words
+        )
+
+    def test_a_take_that_skips_or_adds_speech_is_recorded_again(self):
+        text = "Separate infrastructure like the one I am using in 3rd place"
+        good = [[i * 0.4, i * 0.4 + 0.3, word] for i, word in enumerate(text.split())]
+        skipped = [[i * 0.1, i * 0.1 + 0.08, word] for i, word in enumerate(text.split())]
+        added = [*good[:-2], [good[-2][0], 28.0, "3rd"], [28.1, 28.4, "place"]]
+        for bad in (skipped, added):
+            self.post.side_effect = [self.token(), self.take(b"bad", bad), self.take(b"ok", good)]
+            with self.subTest(bad):
+                self.assertEqual(self.engine().synthesize(text, self.voice).audio, b"ok")
+
+        # Never clean: the least bad take is kept, and the log says where to listen.
+        self.post.side_effect = [
+            self.token(),
+            self.take(b"awful", added),
+            self.take(b"poor", skipped),
+            self.take(b"awful", added),
+        ]
+        with self.assertLogs("devcast.speech.voxcpm", "WARNING"):
+            self.assertEqual(self.engine().synthesize(text, self.voice).audio, b"poor")
+
+    def test_long_paths_and_numbers_are_not_mistaken_for_extra_speech(self):
+        words = [[0, 4, "data_model/data_products/canonical.md"], [4.1, 7.5, "1,234,567"]]
+        self.post.side_effect = [self.token(), self.take(b"ok", words)]
+        spoken = " ".join(word for _start, _end, word in words)
+        self.assertEqual(self.engine().synthesize(spoken, self.voice).audio, b"ok")
+
     def test_a_long_passage_is_split_without_losing_a_word(self):
         voice = SimpleNamespace(engine="voxcpm2")
         text = "word " * 420 + "last"
@@ -560,6 +602,19 @@ class RenderTests(NarrationPageMixin, TestCase):
         # Asking again by hand does not sit out the rest of the wait.
         narration.queue_render(self.page)
         self.assertIsNotNone(narration.claim_job())
+
+    def test_storage_that_refuses_to_delete_does_not_stop_the_worker(self):
+        self.render()
+        RenderJob.objects.update(state=JobState.QUEUED)
+        with (
+            override_settings(DEVCAST_KEEP_PREVIOUS_RENDITIONS=-1),
+            mock.patch.object(segmenter, "render", _fake_render),
+            mock.patch("django.core.files.storage.FileSystemStorage.delete", side_effect=OSError("denied")),
+            self.assertLogs("devcast.narration", "WARNING"),
+        ):
+            self.assertTrue(narration.run_job(narration.claim_job(), engine=self.engine))
+        self.rendition.refresh_from_db()
+        self.assertEqual(self.rendition.status, RenditionStatus.READY)
 
     def test_the_lease_is_renewed_for_each_passage(self):
         job = narration.claim_job()

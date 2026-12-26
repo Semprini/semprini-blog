@@ -6,6 +6,7 @@ that already exists is never synthesized again.
 """
 
 import hashlib
+import logging
 import re
 import socket
 import unicodedata
@@ -36,6 +37,8 @@ from .speech import (
 )
 from .speech import segmenter
 from .speech.base import truncate_error
+
+logger = logging.getLogger(__name__)
 
 _WHITESPACE = re.compile(r"\s+")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
@@ -744,7 +747,13 @@ def prune_page(page_id, keep_previous=None):
     )
     removed = 0
     for rendition in ready[1 + keep_previous :]:
-        rendition.audio.delete(save=False)
+        try:
+            rendition.audio.delete(save=False)
+        except Exception as exc:
+            # Storage may not let us delete. The new recording is already saved, so an
+            # old one left behind is no reason to stop the worker.
+            logger.warning("Could not delete %s: %s", rendition.audio.name, exc)
+            continue
         rendition.delete()
         removed += 1
     return removed

@@ -6,6 +6,7 @@ as ``EngineUnavailable`` rather than as a failure.
 """
 
 import base64
+import logging
 import math
 import os
 import re
@@ -15,6 +16,8 @@ from urllib.parse import urlsplit
 import requests
 
 from .base import Clip, EngineError, EngineUnavailable, truncate_error
+
+logger = logging.getLogger(__name__)
 
 VOICE_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
@@ -43,6 +46,36 @@ def _error_detail(response):
     return f": {truncate_error(detail)}"
 
 
+def _spoken(text):
+    """Brackets as commas. The model skips bracketed words, or loses its place at them and
+    babbles or repeats itself. The number of words stays the same."""
+    text = re.sub(r"(\w)(\s+)\(", r"\1,\2", text)
+    text = re.sub(r"\)(?=\s+\w)", ",", text)
+    return re.sub(r"[()]", "", text)
+
+
+def _flaw(words):
+    """How far a take strays from its text; anything over 1 is a bad one.
+
+    Kurgan times the words it was asked for against the sound it made, so words that were
+    skipped are squeezed into almost no time, and speech that is not in the text makes one
+    word impossibly long. Good takes stay under 25 letters a second and 1.7 seconds a word.
+    """
+    worst = 0.0
+    letters = [len(re.findall(r"[^\W\d_]", word)) for _start, _end, word in words]
+    for index, (start, end, word) in enumerate(words):
+        # Long paths and numbers take a while to say.
+        digits = len(re.findall(r"\d", word))
+        worst = max(worst, (end - start) / max(2, 0.15 * len(word), 0.6 * digits))
+        count = 0
+        for last in range(index, len(words)):
+            count += letters[last]
+            if count >= 30:
+                worst = max(worst, count / (words[last][1] - start) / 25)
+                break
+    return worst
+
+
 class VoxCPMEngine:
     name = "voxcpm2"
     # Changes only when Kurgan's model does.
@@ -54,6 +87,7 @@ class VoxCPMEngine:
     token_url = "https://auth.semprini.me/realms/semprini/protocol/openid-connect/token"
     # Kurgan may hold a request for ten minutes behind a busy GPU, then load the model.
     timeout = (10, 900)
+    max_takes = 3
 
     def __init__(self):
         self.base_url = os.environ.get("KURGAN_SPEECH_URL", "").rstrip("/")
@@ -120,7 +154,21 @@ class VoxCPMEngine:
         if not text.strip() or len(text) > self.text_limit:
             raise EngineError(f"VoxCPM2 takes 1 to {self.text_limit} characters a clip")
 
-        payload = {"model": self.name, "voice": voice_id, "input": text}
+        best, least = None, math.inf
+        for _take in range(self.max_takes):
+            clip = self._take(text, voice_id)
+            flaw = _flaw(clip.words)
+            if flaw < least:
+                best, least = clip, flaw
+            if least <= 1:
+                return best
+        logger.warning(
+            "No clean take in %s (flaw %.1f), listen to: %s", self.max_takes, least, text[:80]
+        )
+        return best
+
+    def _take(self, text, voice_id):
+        payload = {"model": self.name, "voice": voice_id, "input": _spoken(text)}
         response = self._send(payload)
         if response.status_code == 401 and self.secret:
             self.token_until = 0.0
@@ -150,4 +198,8 @@ class VoxCPMEngine:
             previous = start
         if not words:
             raise EngineError("Kurgan returned no word times")
+        # The page is highlighted from its own words, brackets included.
+        written = [word for word in text.split() if re.search(r"\w", word)]
+        if len(written) == len(words):
+            words = [[start, end, word] for (start, end, _), word in zip(words, written)]
         return Clip(audio=audio, duration_s=duration, words=words)

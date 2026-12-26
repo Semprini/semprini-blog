@@ -45,9 +45,15 @@ KURGAN_SPEECH_CLIENT_SECRET=...
 KURGAN_SPEECH_URL=http://127.0.0.1:8080 python manage.py render_narrations
 ```
 
-**Choosing the voice.** In Wagtail add a `Voice` with its own key (`semprini-voxcpm2`), engine
-`voxcpm2` and, as the engine voice ID, a voice Kurgan holds (`hastings`). Give each recording its own
-`Voice`: clips are cached against it. The delivery sliders belong to ElevenLabs and do nothing here.
+**Choosing the voice.** In Wagtail add a `Voice` with its own key (`semprini-hastings-v2`), engine
+`voxcpm2` and, as the engine voice ID, a voice Kurgan holds (`hastings-v2`). Give each recording its
+own `Voice`: clips are cached against it. The delivery sliders belong to ElevenLabs and do nothing here.
 Make the new voice the site default when it should read new posts; a post that names a voice keeps it.
+
+**Keeping the accent steady.** Every section of a post is generated on its own, so a weak sample lets
+the accent wander from one to the next. `hastings` (10 seconds, no transcript) turned American on
+short sections. `hastings-v2` (36 seconds, with an exact transcript) holds its English accent far
+better. Give a new voice a sample of 30 seconds or more and the exact words spoken in it, then listen
+to a post's shortest sections first: they drift the most.
 
 If the PC is off or its GPU is busy, the job stays queued and is tried again every five minutes.
