@@ -60,8 +60,21 @@ def _silence(path, seconds):
         [
             conf.ffmpeg(), "-v", "error", "-y",
             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
-            "-t", f"{seconds:.3f}", "-c:a", "libmp3lame", "-b:a", "128k",
-            str(path),
+            "-t", f"{seconds:.3f}", "-c:a", "pcm_s16le", str(path),
+        ]
+    )
+
+
+def _decode(source, path):
+    """Unpack a clip to plain samples, so that what is measured is what gets joined.
+
+    An MP3's stated length includes the encoder's padding, which joining drops. Timed
+    off that, every section ran about 35 ms later than its audio, and it added up.
+    """
+    _run(
+        [
+            conf.ffmpeg(), "-v", "error", "-y", "-i", str(source),
+            "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(path),
         ]
     )
 
@@ -84,13 +97,15 @@ def render(segments, clips):
         parts, cues, words = [], [], []
         at = 0.0
 
-        gap_file = tmpdir / "gap.mp3"
+        gap_file = tmpdir / "gap.wav"
         if gap:
             _silence(gap_file, gap)
 
         for index, (segment, clip) in enumerate(zip(segments, clips)):
-            part = tmpdir / f"{index:04d}.mp3"
-            part.write_bytes(clip.audio)
+            source = tmpdir / f"{index:04d}.mp3"
+            source.write_bytes(clip.audio)
+            part = tmpdir / f"{index:04d}.wav"
+            _decode(source, part)
             # Trust the file, not the provider: a clip's own report can exclude
             # leading silence, and drift compounds over a long article.
             duration = probe_duration(part)

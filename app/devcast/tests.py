@@ -1,19 +1,23 @@
 import base64
 import datetime
+import pathlib
+import shutil
+import subprocess
 import tempfile
+import unittest
 from io import BytesIO
 from unittest import mock
 
 from django.core.files.base import ContentFile
 from django.core.files.images import ImageFile
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from puput.models import BlogPage
 from wagtail.images.models import Image
 from wagtail.models import Page, Site
 
-from . import narration
+from . import conf, narration
 from .blocks import CodeBlock, ImageBlock, ProseBlock
 from .conversion import blocks_from_richtext
 from .models import (
@@ -212,6 +216,31 @@ def _fake_render(pieces, clips):
         cues.append({"id": piece.block_id, "kind": piece.kind, "start": at, "end": at + 1.0})
         at += 1.0
     return segmenter.Rendered(audio=b"mp3", duration_s=at, cues=cues, words=[])
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class SegmentTimingTests(SimpleTestCase):
+    def test_cues_keep_time_with_the_joined_audio(self):
+        """MP3 padding used to push each section ~35 ms later than the voice."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "tone.mp3"
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=0.5",
+                    "-c:a", "libmp3lame", "-b:a", "128k", str(path),
+                ],
+                check=True,
+            )
+            tone = path.read_bytes()
+        count = 8
+        result = segmenter.render(
+            [Segment(block_id=str(i), kind="text", text="tone") for i in range(count)],
+            [Clip(audio=tone, words=[[0.0, 0.5, "tone"]]) for _ in range(count)],
+        )
+        spoken = count * 0.5 + (count - 1) * conf.segment_gap_ms() / 1000
+        self.assertAlmostEqual(result.words[-1][1], spoken, delta=0.01)
+        # The finished file's own header still counts one lot of padding.
+        self.assertAlmostEqual(result.duration_s, spoken, delta=0.06)
 
 
 class NarrationPageMixin:
