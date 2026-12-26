@@ -85,8 +85,14 @@ def render_attempts():
 
 
 def lease_seconds():
-    """How long a worker owns a job before another may steal it."""
-    return _get("LEASE_SECONDS", 900)
+    """How long a worker owns a job before another may steal it. Renewed for each
+    passage, so it has to outlast the slowest single request, not the whole page."""
+    return _get("LEASE_SECONDS", 1200)
+
+
+def unavailable_retry_seconds():
+    """How long a job waits when its engine cannot work right now."""
+    return _get("UNAVAILABLE_RETRY_SECONDS", 300)
 
 
 def ffmpeg():

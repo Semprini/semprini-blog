@@ -16,11 +16,18 @@
         <form method="POST">
             {% csrf_token %}
             <p>
-                {% blocktrans trimmed with count=plan.resynthesized total=plan.sections chars=plan.billable_chars %}
-                    This records {{ count }} of {{ total }} sections ({{ chars }} characters
-                    of speech to buy). Unchanged sections are reused from audio that has
-                    already been paid for.
-                {% endblocktrans %}
+                {% if plan.metered %}
+                    {% blocktrans trimmed with count=plan.resynthesized total=plan.sections chars=plan.billable_chars %}
+                        This records {{ count }} of {{ total }} sections ({{ chars }} characters
+                        of speech to buy). Unchanged sections are reused from audio that has
+                        already been paid for.
+                    {% endblocktrans %}
+                {% else %}
+                    {% blocktrans trimmed with count=plan.resynthesized total=plan.sections %}
+                        This records {{ count }} of {{ total }} sections, at no cost. Unchanged
+                        sections are reused from existing audio.
+                    {% endblocktrans %}
+                {% endif %}
             </p>
             <p>
                 {% if voice %}
@@ -38,9 +45,9 @@
                     <input type="checkbox" name="rerecord" id="id_rerecord" value="1">
                     {% blocktrans trimmed with total=plan.sections chars=plan.chars %}
                         Re-record every section ({{ total }} sections, {{ chars }} characters).
-                        Use this only when the existing delivery is wrong: it pays for the
-                        whole page again.
+                        Use this only when the existing delivery is wrong.
                     {% endblocktrans %}
+                    {% if plan.metered %}{% trans "It pays for the whole page again." %}{% endif %}
                 </label>
             </p>
             <button type="submit" class="button">{% trans "Queue narration" %}</button>

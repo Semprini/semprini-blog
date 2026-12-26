@@ -40,9 +40,8 @@ services:
       - default
       - internal
 
-  # Drains the narration render queue. Runs the same image as web, but it is
-  # the only process that ever holds ELEVEN_LABS_API_KEY: an internet-facing
-  # gunicorn has no reason to hold a billable credential.
+  # Drains the narration render queue. Renderer credentials belong in
+  # .env.narrator, not in the .env.prod shared with the public web process.
   narrator:
     build:
       context: ./app
@@ -53,8 +52,15 @@ services:
       - ./data/media:/home/app/media
     env_file:
       - ./.env.prod
+      - path: ./.env.narrator
+        required: false
     depends_on:
       - db
+    # Traefik passes speech requests on to The Kurgan from semprini_internal only, and
+    # the token request to auth.semprini.me resolves to an address on it.
+    networks:
+      - default
+      - internal
 
   db:
     image: postgres:18-alpine

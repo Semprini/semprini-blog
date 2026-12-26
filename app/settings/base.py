@@ -219,8 +219,11 @@ DEVCAST_PAGE_BASE = "puput.models.EntryPage"
 DEVCAST_PUPUT_INTEGRATION = True
 DEVCAST_BASE_TEMPLATE = "puput/base.html"
 
-# Narration. Credentials are never listed here: the engine reads
-# ELEVEN_LABS_API_KEY from the environment of the narrator container only.
+# Narration provider credentials are supplied only to the narrator.
+DEVCAST_ENGINES = {
+    "elevenlabs": "devcast.speech.elevenlabs.ElevenLabsEngine",
+    "voxcpm2": "devcast.speech.voxcpm.VoxCPMEngine",
+}
 # The budget is a guard against a runaway re-render, not a target.
 DEVCAST_MONTHLY_CHAR_BUDGET = int(os.environ.get("DEVCAST_MONTHLY_CHAR_BUDGET", 250000))
 DEVCAST_DEFAULT_VOICE = {

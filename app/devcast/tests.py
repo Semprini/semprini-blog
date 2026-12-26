@@ -5,11 +5,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
+from types import SimpleNamespace
 from unittest import mock
 
+import requests
 from django.core.files.base import ContentFile
 from django.core.files.images import ImageFile
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -32,11 +35,118 @@ from .models import (
     SegmentClip,
     Voice,
 )
-from .speech import Clip, EngineError, Segment, segmenter
+from .speech import Clip, EngineError, EngineUnavailable, Segment, segmenter
 from .speech.elevenlabs import words_from_alignment
+from .speech.voxcpm import VoxCPMEngine
 
 # Renders write real files; they belong in /tmp, not in the repo's media root.
 TEST_MEDIA = tempfile.mkdtemp(prefix="devcast-tests-")
+
+
+class VoxCPMTests(SimpleTestCase):
+    """Kurgan is never called from here; every answer is a stand-in for one of its."""
+
+    def setUp(self):
+        self.env = {
+            "KURGAN_SPEECH_URL": "https://render.example",
+            "KURGAN_SPEECH_CLIENT_SECRET": "test-only",
+        }
+        self.voice = SimpleNamespace(key="kurgan", engine_voice_id="paul-v2")
+        self.clip = self.answer(
+            audio_base64=base64.b64encode(b"mp3").decode(),
+            duration_s=1.0,
+            words=[[0.1, 0.5, "Hello"]],
+        )
+        patcher = mock.patch("devcast.speech.voxcpm.requests.post")
+        self.post = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def answer(self, status=200, **body):
+        response = mock.Mock(status_code=status)
+        response.json.return_value = body
+        return response
+
+    def token(self, value="speech-token"):
+        return self.answer(access_token=value, expires_in=300)
+
+    def engine(self):
+        with mock.patch.dict("os.environ", self.env, clear=True):
+            return VoxCPMEngine()
+
+    def test_one_token_serves_several_clips(self):
+        self.post.side_effect = [self.token(), self.clip, self.clip]
+        engine = self.engine()
+        clip = engine.synthesize("Hello", self.voice)
+        engine.synthesize("Hello", self.voice)
+
+        self.assertEqual((clip.audio, clip.words), (b"mp3", [[0.1, 0.5, "Hello"]]))
+        self.assertEqual(self.post.call_count, 3)
+        sent = self.post.call_args
+        self.assertEqual(sent.args[0], "https://render.example/v1/audio/speech")
+        self.assertEqual(sent.kwargs["headers"], {"Authorization": "Bearer speech-token"})
+        self.assertEqual(
+            sent.kwargs["json"], {"model": "voxcpm2", "voice": "paul-v2", "input": "Hello"}
+        )
+
+    def test_a_refused_token_is_replaced_once(self):
+        refused = self.answer(401, error="expired")
+        self.post.side_effect = [self.token("old"), refused, self.token("new"), self.clip]
+        self.engine().synthesize("Hello", self.voice)
+        self.assertEqual(
+            self.post.call_args.kwargs["headers"], {"Authorization": "Bearer new"}
+        )
+
+        self.post.side_effect = [self.token(), refused, self.token(), refused]
+        with self.assertRaisesRegex(EngineError, "401: expired"):
+            self.engine().synthesize("Hello", self.voice)
+
+    def test_the_kurgan_pc_itself_needs_no_secret(self):
+        self.env = {"KURGAN_SPEECH_URL": "http://127.0.0.1:8080"}
+        self.post.side_effect = [self.clip]
+        self.engine().synthesize("Hello", self.voice)
+        self.assertEqual(self.post.call_args.kwargs["headers"], {})
+
+        for env in (
+            {"KURGAN_SPEECH_URL": "https://render.example"},
+            {"KURGAN_SPEECH_URL": "http://render.example", "KURGAN_SPEECH_CLIENT_SECRET": "x"},
+            {},
+        ):
+            self.env = env
+            with self.subTest(env), self.assertRaises(EngineError):
+                self.engine()
+
+    def test_a_pc_that_is_off_or_busy_is_told_apart_from_a_bad_request(self):
+        for answer in (
+            self.answer(502, error="off"),
+            self.answer(503, error="busy"),
+            requests.ConnectTimeout(),
+            requests.ReadTimeout(),
+        ):
+            self.post.side_effect = [self.token(), answer]
+            with self.subTest(answer), self.assertRaises(EngineUnavailable):
+                self.engine().synthesize("Hello", self.voice)
+
+        self.post.side_effect = [self.token(), self.answer(400, error="unknown voice")]
+        with self.assertRaisesRegex(EngineError, "400: unknown voice") as caught:
+            self.engine().synthesize("Hello", self.voice)
+        self.assertNotIsInstance(caught.exception, EngineUnavailable)
+
+    def test_word_times_that_do_not_fit_the_clip_are_refused(self):
+        for words in ([[0, 2, "long"]], [[0.5, 0.6, "b"], [0.1, 0.2, "a"]], [], [["x"]]):
+            bad = self.answer(audio_base64="bXAz", duration_s=1.0, words=words)
+            self.post.side_effect = [self.token(), bad]
+            with self.subTest(words), self.assertRaises(EngineError):
+                self.engine().synthesize("Hello", self.voice)
+
+    def test_a_long_passage_is_split_without_losing_a_word(self):
+        voice = SimpleNamespace(engine="voxcpm2")
+        text = "word " * 420 + "last"
+        pieces = narration.split_pieces([Segment("same-block", "prose", text)], voice)
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(
+            all(len(piece.text) <= 900 and piece.block_id == "same-block" for piece in pieces)
+        )
+        self.assertEqual(" ".join(piece.text for piece in pieces), text)
 
 
 class ProjectPlacementTests(TestCase):
@@ -432,6 +542,48 @@ class RenderTests(NarrationPageMixin, TestCase):
         self.assertEqual(job.state, JobState.QUEUED)
         self.assertEqual(self.rendition.status, RenditionStatus.FAILED)
         self.assertIn("provider exploded", self.rendition.error)
+
+    def test_an_engine_that_is_switched_off_is_waited_for(self):
+        self.engine.synthesize = mock.Mock(side_effect=EngineUnavailable("PC is off"))
+        for _ in range(conf.render_attempts() + 1):
+            RenderJob.objects.update(leased_until=None)
+            job = narration.claim_job()
+            self.assertFalse(narration.run_job(job, engine=self.engine))
+
+        job.refresh_from_db()
+        self.assertEqual((job.state, job.attempts), (JobState.QUEUED, 0))
+        self.assertIsNone(narration.claim_job())
+        state = narration.narration_state(self.page)
+        self.assertEqual(state.code, "queued")
+        self.assertIn("PC is off", state.detail)
+
+        # Asking again by hand does not sit out the rest of the wait.
+        narration.queue_render(self.page)
+        self.assertIsNotNone(narration.claim_job())
+
+    def test_the_lease_is_renewed_for_each_passage(self):
+        job = narration.claim_job()
+        RenderJob.objects.update(leased_until=timezone.now())
+        self.render()
+        job.refresh_from_db()
+        self.assertGreater(job.leased_until, timezone.now() + datetime.timedelta(minutes=10))
+
+    def test_an_engine_that_is_not_set_up_fails_its_own_job_and_the_worker_goes_on(self):
+        call_command("render_narrations", stdout=StringIO(), stderr=StringIO())
+        self.rendition.refresh_from_db()
+        self.assertEqual(self.rendition.status, RenditionStatus.FAILED)
+        self.assertIn("Unknown speech engine", self.rendition.error)
+        self.assertEqual(RenderJob.objects.get().state, JobState.FAILED)
+
+    def test_an_engine_of_our_own_is_not_held_to_the_budget(self):
+        voice = narration.voice_for_page(self.page)
+        voice.engine = "voxcpm2"
+        voice.save()
+        self.rendition = narration.queue_render(self.page)
+        self.assertTrue(narration.render_plan(self.page).is_free)
+        with override_settings(DEVCAST_MONTHLY_CHAR_BUDGET=1):
+            rendition = self.render()
+        self.assertEqual((rendition.status, rendition.billed_chars), (RenditionStatus.READY, 0))
 
     def test_long_blocks_split_for_the_engine_but_stay_one_cue(self):
         long_text = " ".join(f"Sentence number {n}." for n in range(60))

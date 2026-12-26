@@ -72,7 +72,7 @@ This runs the uploader inside the freshly built image, which holds both the stat
      "pg_dump -U \$POSTGRES_USER -d \$POSTGRES_DB" | gzip > ~/snapshots/semprini-blog-$(date -u +%Y%m%dT%H%M%SZ).sql.gz'
    ```
 4. **The host is authoritative for secrets and data.** `.env.prod`, `.env.prod.db`,
-   `data/postgres18_data/`, `data/media/`, `data/backup/` are excluded from the sync. Pushing
+   `.env.narrator`, `data/postgres18_data/`, `data/media/`, `data/backup/` are excluded from the sync. Pushing
    the laptop's copies over them reverts rotated credentials or destroys live data.
 5. `manage.py check` reports **8 pre-existing treebeard/puput warnings**. They are not yours.
 
@@ -98,8 +98,9 @@ sha1sum < app/static/js/avatar.js
 - **Blocks carry a narration contract.** Every block in `devcast/blocks.py` implements
   `narration_text()`, returning what a speech engine should read or `""` to be skipped. A new
   block that omits it silently breaks the audio pipeline.
-- **Narration audio is rendered by the `narrator` container**, not in the request cycle. It is
-  the only process holding `ELEVEN_LABS_API_KEY`.
+- **Narration audio is rendered by the `narrator` container**, not in the request cycle. Two
+  engines: ElevenLabs (paid, `ELEVEN_LABS_API_KEY`) and VoxCPM2 on The Kurgan (free, but the PC has
+  to be on; see `README.md`). Kurgan's secret goes in `.env.narrator`, which web never sees.
 - **Code is never narrated.** `ProseBlock.narration_text()` strips fenced code from the Markdown
   *source* before rendering, then strips `<pre>` from the HTML as a backstop for indented code.
   Source-level stripping is what catches a fence indented inside a list item (the renderer leaves

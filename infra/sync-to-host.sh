@@ -31,6 +31,7 @@ EXCLUDES=(
   # host is authoritative — never push over these
   --exclude '.env.prod'
   --exclude '.env.prod.db'
+  --exclude '.env.narrator'
   --exclude 'data/postgres18_data/'   # the live database volume
   --exclude 'data/media/'             # uploaded images, documents, narration audio
   --exclude 'data/backup/'            # host-side dumps

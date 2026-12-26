@@ -8,11 +8,12 @@ local voice-clone sidecar is a settings change.
 from django.utils.module_loading import import_string
 
 from .. import conf
-from .base import Clip, EngineError, Segment, SpeechEngine
+from .base import Clip, EngineError, EngineUnavailable, Segment, SpeechEngine
 
 __all__ = [
     "Clip",
     "EngineError",
+    "EngineUnavailable",
     "Segment",
     "SpeechEngine",
     "get_engine",

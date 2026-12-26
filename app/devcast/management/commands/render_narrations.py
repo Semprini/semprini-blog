@@ -1,7 +1,7 @@
 """The narrator worker: drains the render queue.
 
 Runs as its own container so a hung provider can never occupy a web worker, and
-so the billable API key lives in exactly one process.
+so the credentials for the voices live in exactly one process.
 """
 
 import signal
@@ -53,17 +53,20 @@ class Command(BaseCommand):
                 f"rendering {rendition.script_hash[:8]} for page {rendition.page_id} "
                 f"(attempt {job.attempts})"
             )
-            try:
-                engine = engines.setdefault(rendition.engine, get_engine(rendition.engine))
-            except EngineError as exc:
-                self.stderr.write(str(exc))
-                break
+            if rendition.engine not in engines:
+                try:
+                    engines[rendition.engine] = get_engine(rendition.engine)
+                except EngineError:
+                    # run_job meets the same error and records it against the job, so
+                    # one engine that is not set up does not stop the others.
+                    pass
 
-            if run_job(job, engine=engine):
+            if run_job(job, engine=engines.get(rendition.engine)):
                 self.stdout.write(self.style.SUCCESS(f"  ready: {rendition.audio.name}"))
             else:
                 job.refresh_from_db()
-                self.stderr.write(f"  failed: {job.last_error}")
+                outcome = "waiting" if job.leased_until else "failed"
+                self.stderr.write(f"  {outcome}: {job.last_error}")
 
             done += 1
             if options["limit"] and done >= options["limit"]:

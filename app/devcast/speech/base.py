@@ -12,6 +12,11 @@ class EngineError(RuntimeError):
     """Anything that stops a synthesis: bad config, provider failure, refusal."""
 
 
+class EngineUnavailable(EngineError):
+    """The provider cannot work right now, but the request itself is fine: a machine
+    that is switched off, or busy. Worth asking again later, not worth giving up on."""
+
+
 @dataclass(frozen=True)
 class Segment:
     """One narratable unit of a page. ``block_id`` is the StreamField child's

@@ -27,7 +27,13 @@ from .models import (
     SegmentClip,
     Voice,
 )
-from .speech import EngineError, Segment, get_engine, get_engine_class
+from .speech import (
+    EngineError,
+    EngineUnavailable,
+    Segment,
+    get_engine,
+    get_engine_class,
+)
 from .speech import segmenter
 from .speech.base import truncate_error
 
@@ -140,6 +146,14 @@ def engine_revision(engine_name, voice):
     return f"{revision}+{voice.tuning_rev}"
 
 
+def is_metered(engine_name):
+    """Whether this engine's characters are bought. Assume so unless it says not."""
+    try:
+        return getattr(get_engine_class(engine_name), "metered", True)
+    except EngineError:
+        return True
+
+
 def current_rendition(page):
     """``(rendition, stale)``: the audio to play, and whether the page has been
     edited since it was recorded."""
@@ -203,7 +217,12 @@ def queue_render(page, voice=None, force=False):
         job.state = JobState.QUEUED
         job.attempts = 0
         job.last_error = ""
-        job.save(update_fields=["state", "attempts", "last_error"])
+        job.leased_until = None
+        job.save(update_fields=["state", "attempts", "last_error", "leased_until"])
+    elif job.state == JobState.QUEUED and job.leased_until:
+        # Waiting for its engine to come back; somebody asking again is a reason to look now.
+        job.leased_until = None
+        job.save(update_fields=["leased_until"])
 
     _cancel_superseded(page, keep=rendition)
     return rendition
@@ -232,15 +251,16 @@ def month_char_usage(now=None):
 
 def claim_job(worker=None):
     """Lease one queued job. ``skip_locked`` plus the lease fence means two
-    workers can never pay for the same synthesis."""
+    workers can never pay for the same synthesis. On a job that is queued,
+    ``leased_until`` is the time to leave it alone until."""
     worker = worker or f"{socket.gethostname()}"
     now = timezone.now()
     with transaction.atomic():
         job = (
             RenderJob.objects.select_for_update(skip_locked=True)
             .filter(
-                Q(state=JobState.QUEUED)
-                | Q(state=JobState.LEASED, leased_until__lt=now)
+                Q(state=JobState.QUEUED, leased_until=None)
+                | Q(state__in=[JobState.QUEUED, JobState.LEASED], leased_until__lt=now)
             )
             .filter(attempts__lt=conf.render_attempts())
             .order_by("created_at")
@@ -259,6 +279,8 @@ def claim_job(worker=None):
 def split_text(text, limit):
     """Split on sentence boundaries so no single request is oversized. The
     pieces stay in one cue, so the reader never sees the seam."""
+    if limit < 1:
+        raise EngineError("Narration segment length must be positive")
     if len(text) <= limit:
         return [text]
     chunks, current = [], ""
@@ -271,13 +293,28 @@ def split_text(text, limit):
             current = candidate
     if current:
         chunks.append(current)
-    # A single sentence longer than the limit still has to go somewhere.
-    return [chunk[:limit] for chunk in chunks if chunk]
+    pieces = []
+    for chunk in chunks:
+        while len(chunk) > limit:
+            split_at = chunk.rfind(" ", 0, limit + 1)
+            if split_at < 1:
+                split_at = limit
+            pieces.append(chunk[:split_at])
+            chunk = chunk[split_at:].lstrip()
+        if chunk:
+            pieces.append(chunk)
+    return pieces
 
 
-def split_pieces(segments):
+def split_pieces(segments, voice):
     """The script as the engine will actually be asked for it."""
     limit = conf.max_segment_chars()
+    try:
+        engine = get_engine_class(voice.engine)
+    except EngineError:
+        # The admin can still show a render plan for a retired provider.
+        engine = None
+    limit = min(limit, getattr(engine, "text_limit", limit))
     return [
         Segment(segment.block_id, segment.kind, chunk)
         for segment in segments
@@ -316,7 +353,7 @@ def forget_clips(page, voice=None):
     voice = voice or voice_for_page(page)
     if voice is None:
         return 0
-    digests = [text_hash(piece.text) for piece in split_pieces(build_script(page))]
+    digests = [text_hash(piece.text) for piece in split_pieces(build_script(page), voice)]
     removed = 0
     for clip in SegmentClip.objects.filter(voice=voice, text_hash__in=set(digests)):
         clip.audio.delete(save=False)
@@ -348,6 +385,7 @@ class RenderPlan:
     resynthesized: int = 0
     chars: int = 0
     billable_chars: int = 0
+    metered: bool = True
     voice: object = None
 
     @property
@@ -370,7 +408,7 @@ def render_plan(page, voice=None, segments=None):
         plan.billable_chars = plan.chars
         return plan
 
-    pieces = split_pieces(segments)
+    pieces = split_pieces(segments, voice)
     digests = [text_hash(piece.text) for piece in pieces]
     cached = clip_cache(digests, voice, engine_revision(voice.engine, voice))
     missing = [
@@ -379,7 +417,9 @@ def render_plan(page, voice=None, segments=None):
         if digest not in cached
     ]
     plan.resynthesized = len({piece.block_id for piece, _digest in missing})
-    plan.billable_chars = sum(len(piece.text) for piece, _digest in missing)
+    plan.metered = is_metered(voice.engine)
+    if plan.metered:
+        plan.billable_chars = sum(len(piece.text) for piece, _digest in missing)
     return plan
 
 
@@ -477,11 +517,17 @@ def narration_state(page):
         )
 
     if current and current.status == RenditionStatus.PENDING:
+        detail = _(
+            "%(count)s of %(total)s sections will be synthesized; the rest are reused."
+        ) % {"count": plan.resynthesized, "total": plan.sections}
+        if current.error:
+            detail = _("Waiting for the voice, and will keep trying. %(reason)s.") % {
+                "reason": current.error
+            }
         return NarrationState(
             "queued",
             _("Queued for recording"),
-            _("%(count)s of %(total)s sections will be synthesized; the rest are reused.")
-            % {"count": plan.resynthesized, "total": plan.sections},
+            detail,
             rendition=current,
             plan=plan,
         )
@@ -558,7 +604,7 @@ def render(rendition, engine=None):
         raise EngineError("Page changed since this rendition was queued")
 
     voice = rendition.voice
-    pieces = split_pieces(segments)
+    pieces = split_pieces(segments, voice)
     digests = [text_hash(piece.text) for piece in pieces]
     # The rendition carries the revision it was queued under, so the cache is
     # keyed on exactly what this recording claims to be.
@@ -570,6 +616,8 @@ def render(rendition, engine=None):
         for piece, digest in zip(pieces, digests)
         if digest not in cached
     )
+    if not is_metered(voice.engine):
+        billable = 0
 
     budget = conf.monthly_char_budget()
     if budget and billable and month_char_usage() + billable > budget:
@@ -592,6 +640,10 @@ def render(rendition, engine=None):
         if stored is not None:
             clips.append(stored.as_clip())
             continue
+        # A long page on a slow engine outlives one lease.
+        RenderJob.objects.filter(rendition=rendition, state=JobState.LEASED).update(
+            leased_until=timezone.now() + timedelta(seconds=conf.lease_seconds())
+        )
         clip = engine.synthesize(
             piece.text,
             voice,
@@ -641,6 +693,22 @@ def run_job(job, engine=None):
     """Render one leased job, recording failure rather than raising."""
     try:
         render(job.rendition, engine=engine)
+    except EngineUnavailable as exc:
+        # Not the job's fault, so it costs no attempt: a post published while the
+        # voice is switched off is read whenever it comes back.
+        message = truncate_error(exc)
+        rendition = job.rendition
+        rendition.status = RenditionStatus.PENDING
+        rendition.error = message
+        rendition.save(update_fields=["status", "error"])
+        job.state = JobState.QUEUED
+        job.attempts = max(0, job.attempts - 1)
+        job.last_error = message
+        job.leased_until = timezone.now() + timedelta(
+            seconds=conf.unavailable_retry_seconds()
+        )
+        job.save(update_fields=["state", "attempts", "last_error", "leased_until"])
+        return False
     except EngineError as exc:
         message = truncate_error(exc)
         rendition = job.rendition
@@ -651,7 +719,8 @@ def run_job(job, engine=None):
         job.state = (
             JobState.FAILED if job.attempts >= conf.render_attempts() else JobState.QUEUED
         )
-        job.save(update_fields=["last_error", "state"])
+        job.leased_until = None
+        job.save(update_fields=["last_error", "state", "leased_until"])
         return False
 
     job.state = JobState.DONE
